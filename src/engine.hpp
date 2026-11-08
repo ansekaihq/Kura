@@ -1,0 +1,301 @@
+#pragma once
+
+#include "checksum.hpp"
+#include "kakuhou/store.hpp"
+
+#include "kagune/core/loop.hpp"
+#include "kagune/fs/file.hpp"
+
+#include <array>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace kakuhou::detail
+{
+    // Magic, length and checksum before the bytes of every chunk
+    inline constexpr std::size_t kChunkHeader = 12;
+
+    // Where the bytes of a chunk are, offset points past the header
+    struct Location
+    {
+        uint32_t segment = 0;
+        uint64_t offset = 0;
+        uint32_t length = 0;
+        uint32_t crc = 0;
+
+        bool operator==(const Location &) const = default;
+    };
+
+    struct Object
+    {
+        ObjectInfo info;
+        std::vector<Location> chunks;
+    };
+
+    struct Part
+    {
+        uint64_t size = 0;
+        std::array<uint8_t, 32> hash{};
+        std::vector<Location> chunks;
+    };
+
+    struct Upload
+    {
+        std::string bucket;
+        std::string key;
+        PutOptions options;
+        std::map<uint32_t, Part> parts;
+    };
+
+    // A file that chunks are added to, readers keep it alive so compaction can drop it under them
+    struct Segment
+    {
+        uint32_t id = 0;
+        std::string path;
+        kagune::fs::File file;
+        uint64_t size = 0;        // Bytes given out, the mutex of the engine guards these numbers
+        uint64_t live = 0;        // Bytes that objects and parts still point to
+        uint32_t upload_refs = 0; // Chunks of parts, compaction leaves such a segment alone
+        uint32_t leases = 0;      // Writers that wrote here and didn't finish, their chunks don't count as live yet
+    };
+
+    class Engine;
+    struct CompactTask;
+
+    // Keeps a segment away from compaction while a writer still needs it
+    struct Lease
+    {
+        std::shared_ptr<Engine> engine;
+        std::shared_ptr<Segment> segment;
+
+        ~Lease();
+    };
+
+    // A log file, a snapshot that covers its last sequence makes it garbage
+    struct LogFile
+    {
+        uint64_t first = 0;
+        std::string path;
+        kagune::fs::File file;
+        uint64_t size = 0;
+        uint64_t last_sequence = 0;
+    };
+
+    struct Allocation
+    {
+        std::shared_ptr<Segment> segment;
+        uint64_t offset = 0; // Of the header
+        std::shared_ptr<Lease> lease;
+    };
+
+    // Waits on many loops for one fsync, so a burst of writes pays for one sync
+    struct SyncWaiter
+    {
+        kagune::Loop *loop;
+        uint64_t need;
+        DoneCallback callback;
+    };
+
+    struct SyncState
+    {
+        uint64_t durable = 0; // Everything up to this is on the disk
+        bool running = false;
+        std::vector<SyncWaiter> waiters;
+    };
+
+    enum class RecordType : uint8_t
+    {
+        CreateBucket = 1,
+        DropBucket = 2,
+        Put = 3,
+        Delete = 4,
+        BeginUpload = 5,
+        PutPart = 6,
+        AbortUpload = 7,
+        CompleteUpload = 8,
+        Relocate = 9
+    };
+
+    // Moves one chunk of an object to its new place
+    struct Relocation
+    {
+        std::string bucket;
+        std::string key;
+        uint64_t sequence = 0; // Of the object, a newer version is left alone
+        uint32_t index = 0;
+        Location from;
+        Location to;
+    };
+
+    // Runs a function on the thread of a loop, at once if it is the current one
+    void run_on(kagune::Loop *target, kagune::Loop *current, std::function<void()> function);
+
+    class Engine : public std::enable_shared_from_this<Engine>
+    {
+    public:
+        explicit Engine(Options options);
+
+        // Open the folder and read what is there
+        static void open(kagune::Loop &loop, Options options, Callback<std::shared_ptr<Engine>> callback);
+
+        const Options &options() const;
+
+        void create_bucket(kagune::Loop &loop, std::string name, DoneCallback callback);
+        void drop_bucket(kagune::Loop &loop, std::string name, DoneCallback callback);
+        std::vector<std::string> buckets() const;
+
+        std::expected<ObjectWriter, Error> put(kagune::Loop &loop, std::string bucket, std::string key, PutOptions options);
+        std::expected<ObjectReader, Error> get(kagune::Loop &loop, std::string_view bucket, std::string_view key, std::optional<Range> range);
+        std::expected<ObjectInfo, Error> head(std::string_view bucket, std::string_view key) const;
+        void remove(kagune::Loop &loop, std::string bucket, std::string key, DoneCallback callback);
+        std::expected<ListPage, Error> list(std::string_view bucket, std::string_view prefix, std::string_view after, std::size_t limit) const;
+
+        void begin_upload(kagune::Loop &loop, std::string bucket, std::string key, PutOptions options, Callback<std::string> callback);
+        std::expected<ObjectWriter, Error> put_part(kagune::Loop &loop, std::string upload, uint32_t number);
+        void complete_upload(kagune::Loop &loop, std::string upload, std::vector<uint32_t> parts, Callback<ObjectInfo> callback);
+        void abort_upload(kagune::Loop &loop, std::string upload, DoneCallback callback);
+
+        std::expected<std::vector<Change>, Error> changes(uint64_t after, std::size_t limit) const;
+        void compact(kagune::Loop &loop, double live_below, Callback<CompactResult> callback);
+        void snapshot(kagune::Loop &loop, DoneCallback callback);
+        Stats stats() const;
+
+        // For writers: get room for a chunk in the current segment
+        void allocate(kagune::Loop &loop, uint64_t bytes, Callback<Allocation> callback);
+
+        // For writers: a chunk is written, the result is what sync_data has to reach
+        uint64_t mark_written(uint32_t segment);
+
+        // For writers: wait until written chunks are on the disk
+        void sync_data(kagune::Loop &loop, uint64_t generation, DoneCallback callback);
+
+        // For writers: make an object or a part visible, after its chunks are on the disk
+        void commit_put(kagune::Loop &loop, Object object, Callback<ObjectInfo> callback);
+        void commit_part(kagune::Loop &loop, std::string upload, uint32_t number, Part part, Callback<ObjectInfo> callback);
+
+        // For leases
+        void release(Segment &segment);
+
+    private:
+        using Check = std::function<std::optional<Error>()>;
+
+        // Check, write to the log, apply, and answer when the log is on the disk
+        // The check, the sequence and the apply happen under one lock, so the log and the memory always agree
+        void commit(kagune::Loop &loop, RecordType type, std::string payload, Check check, std::function<void()> after_apply, DoneCallback callback);
+
+        // Change the memory by a record, the log replay uses the same function
+        void apply(RecordType type, uint64_t sequence, std::string_view payload);
+
+        void count_chunks(const std::vector<Location> &chunks, int64_t sign, bool upload);
+        void remember(ChangeKind kind, uint64_t sequence, const std::string &bucket, const std::string &key);
+        void request_log_sync(kagune::Loop &loop, uint64_t end, DoneCallback callback);
+        void run_data_sync(kagune::Loop &loop);
+        void run_log_sync(kagune::Loop &loop);
+        void finish_sync(SyncState &state, kagune::Loop &loop, uint64_t reached, bool failed);
+        void open_segment(kagune::Loop &loop);
+        void open_log(kagune::Loop &loop, std::function<void(bool)> done);
+        std::string encode_snapshot() const;
+        bool decode_snapshot(std::string_view bytes);
+        void replay(std::string_view bytes, LogFile &log);
+        void maybe_snapshot(kagune::Loop &loop);
+
+        friend struct OpenTask;
+        friend struct CompactTask;
+
+        // Pick the segments to compact, the caller holds the lock
+        void choose(CompactTask &task, double live_below);
+
+        Options options_;
+        mutable std::mutex mutex_;
+
+        // Memory of the store
+        std::map<std::string, std::map<std::string, Object, std::less<>>, std::less<>> buckets_;
+        std::map<std::string, Upload, std::less<>> uploads_;
+        std::deque<Change> changes_;
+        uint64_t sequence_ = 0;
+        uint64_t snapshot_sequence_ = 0;
+
+        // Files
+        std::map<uint32_t, std::shared_ptr<Segment>> segments_;
+        std::shared_ptr<Segment> current_;
+        bool opening_segment_ = false;
+        std::vector<std::pair<kagune::Loop *, std::function<void(bool)>>> room_waiters_; // Writers that wait for a new segment
+        uint32_t next_segment_ = 1;
+        std::vector<std::shared_ptr<LogFile>> logs_;
+        std::shared_ptr<LogFile> log_;
+        uint64_t next_log_ = 1;
+        std::set<std::shared_ptr<LogFile>> dirty_logs_;
+        uint64_t log_position_ = 0; // Bytes of all records ever written, a record is known by its place here
+        uint64_t changes_floor_ = 0; // Changes before this aren't kept
+        bool compacting_ = false;
+        bool broken_ = false; // A write to the log failed, memory and disk may differ, so nothing more is written
+        uint64_t log_since_snapshot_ = 0;
+        bool snapshotting_ = false;
+        std::unique_ptr<kagune::fs::File> root_folder_;
+        std::unique_ptr<kagune::fs::File> data_folder_;
+        std::unique_ptr<kagune::fs::File> log_folder_;
+
+        // Durability
+        uint64_t written_generation_ = 0;
+        std::set<uint32_t> dirty_segments_;
+        SyncState data_sync_;
+        std::map<uint64_t, uint64_t> log_writes_; // Writes in the air, start to end, the log is only durable up to the first gap
+        uint64_t log_written_ = 0;                // Everything before this reached the file
+        SyncState log_sync_;
+    };
+
+    struct WriterCore : std::enable_shared_from_this<WriterCore>
+    {
+        std::shared_ptr<Engine> engine;
+        kagune::Loop *loop = nullptr;
+        bool dropped = false;
+        bool busy = false;
+        bool finished = false;
+
+        std::string bucket;
+        std::string key;
+        PutOptions options;
+        std::string upload; // A part when this is set
+        uint32_t number = 0;
+
+        std::shared_ptr<std::string> chunk; // Room for the header first, then the bytes
+        std::vector<Location> chunks;
+        std::vector<std::shared_ptr<Lease>> leases;
+        Sha256 hash;
+        uint64_t size = 0;
+        uint64_t generation = 0; // Of the last written chunk
+
+        void write(std::string_view bytes, DoneCallback callback);
+        void finish(Callback<ObjectInfo> callback);
+        void flush(std::function<void(std::optional<Error>)> done);
+    };
+
+    struct ReaderCore : std::enable_shared_from_this<ReaderCore>
+    {
+        std::shared_ptr<Engine> engine;
+        kagune::Loop *loop = nullptr;
+        bool dropped = false;
+        bool busy = false;
+
+        ObjectInfo info;
+        std::vector<Location> chunks;
+        std::vector<uint64_t> starts; // Offset of every chunk in the object
+        std::vector<std::shared_ptr<Segment>> segments;
+        uint64_t position = 0;
+        uint64_t end = 0;
+
+        std::shared_ptr<std::string> cache; // The last chunk that was read
+        std::size_t cached = SIZE_MAX;
+
+        void read(std::span<char> buffer, Callback<std::size_t> callback);
+    };
+} // namespace kakuhou::detail
