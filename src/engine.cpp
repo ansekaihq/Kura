@@ -2,9 +2,12 @@
 
 #include "encoding.hpp"
 
+#include "kagune/core/timer.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <condition_variable>
 #include <filesystem>
 #include <random>
 #include <utility>
@@ -316,6 +319,52 @@ Lease::~Lease()
 
 Engine::Engine(Options options) : options_(std::move(options))
 {
+    std::mutex ready_mutex;
+    std::condition_variable ready;
+    kagune::Loop *started = nullptr;
+
+    sync_thread_ = std::thread([&]
+    {
+        kagune::Loop loop({.entries = 64});
+
+        // A post doesn't keep run() going, the timer does
+        kagune::Timer keep(loop);
+
+        keep.every(std::chrono::hours(1), [] {});
+
+        // The notify stays under the lock, the constructor and its locals can't be gone before it
+        {
+            std::scoped_lock lock(ready_mutex);
+            started = &loop;
+            ready.notify_one();
+        }
+
+        loop.run();
+    });
+
+    std::unique_lock lock(ready_mutex);
+
+    ready.wait(lock, [&] { return started != nullptr; });
+    sync_loop_ = started;
+}
+
+/**
+ * Destructor
+ */
+Engine::~Engine()
+{
+    kagune::Loop *loop = sync_loop_;
+
+    loop->post([loop] { loop->stop(); });
+
+    // The last owner can be a callback of a sync round, a thread can't wait for itself
+    if (sync_thread_.get_id() == std::this_thread::get_id())
+    {
+        sync_thread_.detach();
+        return;
+    }
+
+    sync_thread_.join();
 }
 
 const Options &Engine::options() const
@@ -693,7 +742,9 @@ void Engine::request_log_sync(kagune::Loop &loop, uint64_t end, DoneCallback cal
 
     if (start)
     {
-        run_log_sync(loop);
+        auto self = shared_from_this();
+
+        sync_loop_->post([self] { self->run_log_sync(*self->sync_loop_); });
     }
 }
 
@@ -760,7 +811,9 @@ void Engine::sync_data(kagune::Loop &loop, uint64_t generation, DoneCallback cal
 
     if (start)
     {
-        run_data_sync(loop);
+        auto self = shared_from_this();
+
+        sync_loop_->post([self] { self->run_data_sync(*self->sync_loop_); });
     }
 }
 

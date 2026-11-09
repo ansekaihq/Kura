@@ -581,3 +581,61 @@ KAKUHOU_TEST(many_loops_write_at_once)
 
     KAKUHOU_CHECK(store->stats().objects == 240 && store->stats().sequence == 241);
 }
+
+KAKUHOU_TEST(a_loop_that_stops_leaves_no_one_waiting)
+{
+    // A real disk, the fsync has to take long enough for the other loop to stop under it
+    TempFolder folder(".");
+    std::shared_ptr<Store> store;
+
+    {
+        Loop loop(kLoop);
+
+        store = open_store(loop, small(folder.path()));
+        make_bucket(loop, *store, "saves");
+    }
+
+    // Many writes in the air on two loops, the first loop stops turning as soon as its own are answered
+    auto burst = [&store](const std::string &prefix, int count)
+    {
+        Loop loop(kLoop);
+        int started = 0;
+        int finished = 0;
+        bool done = false;
+        std::function<void()> next;
+
+        next = [&]
+        {
+            if (started == count)
+            {
+                return;
+            }
+
+            store->put_bytes(loop, "saves", prefix + std::to_string(started++), std::string(512, 'x'), {}, [&](std::expected<ObjectInfo, Error> info)
+            {
+                KAKUHOU_CHECK(info.has_value());
+
+                done = ++finished == count;
+                next();
+            });
+        };
+
+        for (int index = 0; index < 32; index++)
+        {
+            next();
+        }
+
+        kakuhou::test::drive(loop, done);
+    };
+
+    for (int round = 0; round < 20; round++)
+    {
+        std::thread quick([&] { burst("quick/" + std::to_string(round) + "/", 100); });
+        std::thread long_one([&] { burst("long/" + std::to_string(round) + "/", 340); });
+
+        quick.join();
+        long_one.join();
+    }
+
+    KAKUHOU_CHECK(store->stats().objects == 20 * 440);
+}

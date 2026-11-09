@@ -22,10 +22,10 @@ kakuhou::test::Registration::Registration(const char *name, TestFunction functio
     tests().emplace_back(name, function);
 }
 
-kakuhou::test::TempFolder::TempFolder()
+kakuhou::test::TempFolder::TempFolder(const std::string &base)
 {
-    char pattern[] = "/tmp/kakuhou_XXXXXX";
-    KAKUHOU_CHECK(::mkdtemp(pattern) != nullptr);
+    std::string pattern = base + "/kakuhou_XXXXXX";
+    KAKUHOU_CHECK(::mkdtemp(pattern.data()) != nullptr);
     path_ = pattern;
 }
 

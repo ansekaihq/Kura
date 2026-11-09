@@ -30,4 +30,9 @@ target_compile_options(kakuhou PRIVATE -Wall -Wextra)
 if(PROJECT_IS_TOP_LEVEL)
     enable_testing()
     add_subdirectory(tests)
+
+    # Measures a real disk, nothing runs it by itself
+    add_executable(store_bench benchmarks/store_bench.cpp)
+    target_link_libraries(store_bench PRIVATE kakuhou)
+    target_compile_options(store_bench PRIVATE -Wall -Wextra)
 endif()

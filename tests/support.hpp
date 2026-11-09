@@ -44,7 +44,8 @@ namespace kakuhou::test
     class TempFolder
     {
     public:
-        TempFolder();
+        // In /tmp unless a base is given, /tmp is often memory where fsync costs nothing
+        explicit TempFolder(const std::string &base = "/tmp");
         ~TempFolder();
 
         const std::string &path() const;

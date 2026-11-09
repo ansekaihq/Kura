@@ -17,6 +17,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace kakuhou::detail
@@ -144,6 +145,12 @@ namespace kakuhou::detail
     public:
         explicit Engine(Options options);
 
+        // Destructor, stops the thread of the syncs
+        ~Engine();
+
+        Engine(const Engine &) = delete;
+        Engine &operator=(const Engine &) = delete;
+
         // Open the folder and read what is there
         static void open(kagune::Loop &loop, Options options, Callback<std::shared_ptr<Engine>> callback);
 
@@ -243,6 +250,11 @@ namespace kakuhou::detail
         std::unique_ptr<kagune::fs::File> root_folder_;
         std::unique_ptr<kagune::fs::File> data_folder_;
         std::unique_ptr<kagune::fs::File> log_folder_;
+
+        // Rounds of fsync run on a loop of their own, a loop of a caller can stop turning when its own work is done
+        // and a round that it started would then never answer the waiters of the other loops
+        kagune::Loop *sync_loop_ = nullptr;
+        std::thread sync_thread_;
 
         // Durability
         uint64_t written_generation_ = 0;
