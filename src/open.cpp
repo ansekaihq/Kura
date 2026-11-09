@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <set>
 #include <system_error>
 
 /**
@@ -26,6 +27,7 @@ namespace kakuhou::detail
         std::vector<std::pair<uint32_t, std::string>> segments;
         std::vector<std::pair<uint64_t, std::string>> logs;
         bool has_snapshot = false;
+        std::set<uint32_t> repaired;
 
         void fail(Error error)
         {
@@ -204,7 +206,7 @@ namespace kakuhou::detail
         {
             if (index == logs.size())
             {
-                start_log();
+                repair(0);
                 return;
             }
 
@@ -232,6 +234,74 @@ namespace kakuhou::detail
 
                     self->read_logs(index + 1);
                 });
+            });
+        }
+
+        // Small objects carry their chunk in the log, after a power cut the segment may have lost it
+        // Writing the same bytes again costs little and never hurts, the segments are synced before new work starts
+        void repair(std::size_t index)
+        {
+            std::vector<Repair> &repairs = engine->repairs_;
+
+            if (index == repairs.size())
+            {
+                sync_repaired();
+                return;
+            }
+
+            auto segment = engine->segments_.find(repairs[index].segment);
+
+            // Compaction removed the segment, a later record points the object to its copy
+            if (segment == engine->segments_.end())
+            {
+                repair(index + 1);
+                return;
+            }
+
+            auto file = std::make_shared<File>(*loop, segment->second->file.fd(), false);
+            auto target = segment->second;
+
+            file->write(repairs[index].offset, repairs[index].bytes, [self = shared_from_this(), file, target, index](kagune::fs::IoResult written)
+            {
+                if (!written)
+                {
+                    self->fail(Error::Io);
+                    return;
+                }
+
+                const Repair &done = self->engine->repairs_[index];
+
+                target->size = std::max(target->size, done.offset + done.bytes.size());
+                self->repaired.insert(target->id);
+                self->repair(index + 1);
+            });
+        }
+
+        void sync_repaired()
+        {
+            engine->repairs_.clear();
+            engine->repairs_.shrink_to_fit();
+
+            if (repaired.empty())
+            {
+                start_log();
+                return;
+            }
+
+            uint32_t id = *repaired.begin();
+            auto file = std::make_shared<File>(*loop, engine->segments_.at(id)->file.fd(), false);
+
+            repaired.erase(repaired.begin());
+
+            file->sync([self = shared_from_this(), file](kagune::fs::DoneResult synced)
+            {
+                if (!synced)
+                {
+                    self->fail(Error::Io);
+                    return;
+                }
+
+                self->sync_repaired();
             });
         }
 

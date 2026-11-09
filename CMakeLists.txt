@@ -23,7 +23,10 @@ add_library(kakuhou STATIC ${KAKUHOU_SOURCES})
 
 target_compile_features(kakuhou PUBLIC cxx_std_23)
 target_include_directories(kakuhou PUBLIC include)
-target_link_libraries(kakuhou PUBLIC kagune)
+# SHA-256 comes from OpenSSL, it uses the SHA instructions of the CPU
+find_package(OpenSSL REQUIRED)
+
+target_link_libraries(kakuhou PUBLIC kagune PRIVATE OpenSSL::Crypto)
 target_compile_options(kakuhou PRIVATE -Wall -Wextra)
 
 # Tests only when kakuhou is not a subproject

@@ -446,24 +446,20 @@ void Engine::apply(RecordType type, uint64_t sequence, std::string_view payload)
     }
     case RecordType::Put:
     {
+        put_object(decode_object(in), sequence);
+        break;
+    }
+    case RecordType::PutInline:
+    {
         Object object = decode_object(in);
-        auto bucket = buckets_.find(object.info.bucket);
+        std::string chunk = in.text();
 
-        if (bucket == buckets_.end())
+        if (replaying_ && object.chunks.size() == 1 && chunk.size() == object.chunks.front().length + kChunkHeader)
         {
-            break;
+            repairs_.push_back({object.chunks.front().segment, object.chunks.front().offset - kChunkHeader, std::move(chunk)});
         }
 
-        object.info.sequence = sequence;
-
-        if (auto old = bucket->second.find(object.info.key); old != bucket->second.end())
-        {
-            count_chunks(old->second.chunks, -1, false);
-        }
-
-        count_chunks(object.chunks, 1, false);
-        remember(ChangeKind::Put, sequence, object.info.bucket, object.info.key);
-        bucket->second.insert_or_assign(object.info.key, std::move(object));
+        put_object(std::move(object), sequence);
         break;
     }
     case RecordType::Delete:
@@ -616,9 +612,34 @@ void Engine::apply(RecordType type, uint64_t sequence, std::string_view payload)
 }
 
 /**
+ * Put an object in the memory, the old version gives its bytes back
+ */
+void Engine::put_object(Object object, uint64_t sequence)
+{
+    auto bucket = buckets_.find(object.info.bucket);
+
+    if (bucket == buckets_.end())
+    {
+        return;
+    }
+
+    object.info.sequence = sequence;
+
+    if (auto old = bucket->second.find(object.info.key); old != bucket->second.end())
+    {
+        count_chunks(old->second.chunks, -1, false);
+    }
+
+    count_chunks(object.chunks, 1, false);
+    remember(ChangeKind::Put, sequence, object.info.bucket, object.info.key);
+    bucket->second.insert_or_assign(object.info.key, std::move(object));
+}
+
+/**
  * Check, write to the log, apply, and answer
  */
-void Engine::commit(kagune::Loop &loop, RecordType type, std::string payload, Check check, std::function<void()> after_apply, DoneCallback callback)
+void Engine::commit(kagune::Loop &loop, RecordType type, std::string payload, Check check, std::function<void()> after_apply, DoneCallback callback,
+                    uint64_t inline_bytes)
 {
     std::shared_ptr<LogFile> log;
     auto record = std::make_shared<std::string>();
@@ -659,7 +680,7 @@ void Engine::commit(kagune::Loop &loop, RecordType type, std::string payload, Ch
             start = log_position_;
             end = log_position_ += record->size();
             log_writes_.emplace(start, end);
-            log_since_snapshot_ += record->size();
+            log_since_snapshot_ += record->size() - inline_bytes + inline_bytes / kInlineWeight;
         }
     }
 
@@ -1189,16 +1210,22 @@ std::expected<kakuhou::ObjectWriter, Error> Engine::put_part(kagune::Loop &loop,
 /**
  * Make an object visible
  */
-void Engine::commit_put(kagune::Loop &loop, Object object, Callback<ObjectInfo> callback)
+void Engine::commit_put(kagune::Loop &loop, Object object, Callback<ObjectInfo> callback, std::shared_ptr<std::string> inline_chunk)
 {
     Encoder payload;
     auto result = std::make_shared<ObjectInfo>();
     std::string bucket = object.info.bucket;
     std::string key = object.info.key;
+    uint64_t inline_bytes = inline_chunk ? inline_chunk->size() : 0;
 
     encode_object(payload, object);
 
-    commit(loop, RecordType::Put, std::move(payload.bytes()), [this, bucket]() -> std::optional<Error>
+    if (inline_chunk)
+    {
+        payload.text(*inline_chunk);
+    }
+
+    commit(loop, inline_chunk ? RecordType::PutInline : RecordType::Put, std::move(payload.bytes()), [this, bucket]() -> std::optional<Error>
     {
         return buckets_.contains(bucket) ? std::nullopt : std::optional(Error::BucketNotFound);
     }, [this, result, bucket, key] { *result = buckets_.at(bucket).at(key).info; }, [result, callback](std::expected<void, Error> done)
@@ -1210,7 +1237,7 @@ void Engine::commit_put(kagune::Loop &loop, Object object, Callback<ObjectInfo> 
         }
 
         callback(*result);
-    });
+    }, inline_bytes);
 }
 
 /**
@@ -1734,6 +1761,8 @@ void Engine::replay(std::string_view bytes, LogFile &log)
 {
     std::size_t position = 0;
 
+    replaying_ = true;
+
     while (bytes.size() - position >= kRecordHeader + kRecordPrefix)
     {
         Decoder header(bytes.substr(position, kRecordHeader));
@@ -1766,6 +1795,8 @@ void Engine::replay(std::string_view bytes, LogFile &log)
         log.last_sequence = std::max(log.last_sequence, sequence);
         position += kRecordHeader + length;
     }
+
+    replaying_ = false;
 }
 
 /**
@@ -1830,79 +1861,91 @@ void Engine::snapshot(kagune::Loop &loop, DoneCallback callback)
 
         auto bytes = std::make_shared<std::string>();
         uint64_t covered = 0;
+        uint64_t generation = 0;
 
         {
             std::scoped_lock lock(self->mutex_);
 
             *bytes = self->encode_snapshot();
             covered = self->sequence_;
+            generation = self->written_generation_;
             self->log_since_snapshot_ = 0;
         }
 
         std::string temporary = self->options_.path + "/snapshot.tmp";
 
-        File::open(loop, temporary, {.read = true, .write = true, .create = true, .truncate = true}, [self, &loop, bytes, covered, temporary, finish](kagune::fs::OpenResult opened)
+        // A small object may only be safe in the log so far, its segment reaches the disk before the logs can go
+        self->sync_data(loop, generation, [self, &loop, bytes, covered, temporary, finish](std::expected<void, Error> synced)
         {
-            if (!opened)
+            if (!synced)
             {
                 finish(fail(Error::Io));
                 return;
             }
 
-            auto file = std::make_shared<File>(std::move(*opened));
-
-            file->write(0, *bytes, [self, &loop, file, bytes, covered, temporary, finish](IoResult written)
+            File::open(loop, temporary, {.read = true, .write = true, .create = true, .truncate = true}, [self, &loop, bytes, covered, temporary, finish](kagune::fs::OpenResult opened)
             {
-                if (!written)
+                if (!opened)
                 {
                     finish(fail(Error::Io));
                     return;
                 }
 
-                file->sync([self, &loop, file, covered, temporary, finish](kagune::fs::DoneResult synced)
+                auto file = std::make_shared<File>(std::move(*opened));
+
+                file->write(0, *bytes, [self, &loop, file, bytes, covered, temporary, finish](IoResult written)
                 {
-                    if (!synced)
+                    if (!written)
                     {
                         finish(fail(Error::Io));
                         return;
                     }
 
-                    // The rename swaps the old snapshot for the new one in one step
-                    kagune::fs::rename(loop, temporary, self->options_.path + "/snapshot", [self, &loop, covered, finish](kagune::fs::DoneResult renamed)
+                    file->sync([self, &loop, file, covered, temporary, finish](kagune::fs::DoneResult synced)
                     {
-                        if (!renamed)
+                        if (!synced)
                         {
                             finish(fail(Error::Io));
                             return;
                         }
 
-                        sync_folder(loop, *self->root_folder_, [self, &loop, covered, finish](bool ok)
+                        // The rename swaps the old snapshot for the new one in one step
+                        kagune::fs::rename(loop, temporary, self->options_.path + "/snapshot", [self, &loop, covered, finish](kagune::fs::DoneResult renamed)
                         {
-                            if (!ok)
+                            if (!renamed)
                             {
                                 finish(fail(Error::Io));
                                 return;
                             }
 
-                            std::vector<std::shared_ptr<LogFile>> old;
-
+                            sync_folder(loop, *self->root_folder_, [self, &loop, covered, finish](bool ok)
                             {
-                                std::scoped_lock lock(self->mutex_);
+                                if (!ok)
+                                {
+                                    finish(fail(Error::Io));
+                                    return;
+                                }
 
-                                self->snapshot_sequence_ = covered;
+                                std::vector<std::shared_ptr<LogFile>> old;
 
-                                auto split = std::ranges::partition(self->logs_, [&](const auto &log) { return log == self->log_ || log->last_sequence > covered; });
+                                {
+                                    std::scoped_lock lock(self->mutex_);
 
-                                old.assign(split.begin(), split.end());
-                                self->logs_.erase(split.begin(), split.end());
-                            }
+                                    self->snapshot_sequence_ = covered;
 
-                            for (const auto &log : old)
-                            {
-                                kagune::fs::remove(loop, log->path, [](kagune::fs::DoneResult) {});
-                            }
+                                    auto split = std::ranges::partition(self->logs_, [&](const auto &log) { return log == self->log_ || log->last_sequence > covered; });
 
-                            finish({});
+                                    old.assign(split.begin(), split.end());
+                                    self->logs_.erase(split.begin(), split.end());
+                                }
+
+                                for (const auto &log : old)
+                                {
+                                    kagune::fs::remove(loop, log->path, [](kagune::fs::DoneResult) {});
+                                }
+
+                                finish({});
+                            });
                         });
                     });
                 });

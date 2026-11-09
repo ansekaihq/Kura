@@ -25,6 +25,13 @@ namespace kakuhou::detail
     // Magic, length and checksum before the bytes of every chunk
     inline constexpr std::size_t kChunkHeader = 12;
 
+    // An object of one chunk up to this size also travels inside its log record
+    // Its answer then waits for one fsync of the log instead of the segment and then the log
+    inline constexpr std::size_t kInlineLimit = 64 * 1024;
+
+    // Inline bytes count this much less toward the next snapshot, they make a replay read more but apply nothing more
+    inline constexpr uint64_t kInlineWeight = 16;
+
     // Where the bytes of a chunk are, offset points past the header
     struct Location
     {
@@ -123,7 +130,16 @@ namespace kakuhou::detail
         PutPart = 6,
         AbortUpload = 7,
         CompleteUpload = 8,
-        Relocate = 9
+        Relocate = 9,
+        PutInline = 10 // A put that carries its chunk, a replay writes the chunk again in case the segment lost it
+    };
+
+    // A chunk that a replay found in the log, the segment may not have it after a power cut
+    struct Repair
+    {
+        uint32_t segment = 0;
+        uint64_t offset = 0; // Of the header
+        std::string bytes;   // Header and payload
     };
 
     // Moves one chunk of an object to its new place
@@ -186,7 +202,7 @@ namespace kakuhou::detail
         void sync_data(kagune::Loop &loop, uint64_t generation, DoneCallback callback);
 
         // For writers: make an object or a part visible, after its chunks are on the disk
-        void commit_put(kagune::Loop &loop, Object object, Callback<ObjectInfo> callback);
+        void commit_put(kagune::Loop &loop, Object object, Callback<ObjectInfo> callback, std::shared_ptr<std::string> inline_chunk = nullptr);
         void commit_part(kagune::Loop &loop, std::string upload, uint32_t number, Part part, Callback<ObjectInfo> callback);
 
         // For leases
@@ -197,12 +213,14 @@ namespace kakuhou::detail
 
         // Check, write to the log, apply, and answer when the log is on the disk
         // The check, the sequence and the apply happen under one lock, so the log and the memory always agree
-        void commit(kagune::Loop &loop, RecordType type, std::string payload, Check check, std::function<void()> after_apply, DoneCallback callback);
+        void commit(kagune::Loop &loop, RecordType type, std::string payload, Check check, std::function<void()> after_apply, DoneCallback callback,
+                    uint64_t inline_bytes = 0);
 
         // Change the memory by a record, the log replay uses the same function
         void apply(RecordType type, uint64_t sequence, std::string_view payload);
 
         void count_chunks(const std::vector<Location> &chunks, int64_t sign, bool upload);
+        void put_object(Object object, uint64_t sequence);
         void remember(ChangeKind kind, uint64_t sequence, const std::string &bucket, const std::string &key);
         void request_log_sync(kagune::Loop &loop, uint64_t end, DoneCallback callback);
         void run_data_sync(kagune::Loop &loop);
@@ -245,6 +263,8 @@ namespace kakuhou::detail
         uint64_t changes_floor_ = 0; // Changes before this aren't kept
         bool compacting_ = false;
         bool broken_ = false; // A write to the log failed, memory and disk may differ, so nothing more is written
+        bool replaying_ = false;
+        std::vector<Repair> repairs_; // Filled by a replay, the open writes them before anything else
         uint64_t log_since_snapshot_ = 0;
         bool snapshotting_ = false;
         std::unique_ptr<kagune::fs::File> root_folder_;
@@ -280,6 +300,7 @@ namespace kakuhou::detail
         uint32_t number = 0;
 
         std::shared_ptr<std::string> chunk; // Room for the header first, then the bytes
+        std::shared_ptr<std::string> inline_chunk; // The only chunk of a small object, with its header
         std::vector<Location> chunks;
         std::vector<std::shared_ptr<Lease>> leases;
         Sha256 hash;

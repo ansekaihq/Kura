@@ -158,7 +158,8 @@ int main(int argc, char **argv)
         kagune::Loop loop({.entries = 64});
         bool done = false;
 
-        kakuhou::Store::open(loop, {.path = argv[1]}, [&](std::expected<std::shared_ptr<kakuhou::Store>, kakuhou::Error> opened)
+        // BENCH_NOSYNC shows the ceiling of everything that isn't the disk
+        kakuhou::Store::open(loop, {.path = argv[1], .sync = std::getenv("BENCH_NOSYNC") == nullptr}, [&](std::expected<std::shared_ptr<kakuhou::Store>, kakuhou::Error> opened)
         {
             if (!opened)
             {

@@ -639,3 +639,43 @@ KAKUHOU_TEST(a_loop_that_stops_leaves_no_one_waiting)
 
     KAKUHOU_CHECK(store->stats().objects == 20 * 440);
 }
+
+KAKUHOU_TEST(small_objects_survive_a_lost_segment)
+{
+    TempFolder folder;
+    std::shared_ptr<Store> store;
+
+    {
+        Loop loop(kLoop);
+
+        store = open_store(loop, small(folder.path()));
+        make_bucket(loop, *store, "saves");
+
+        // Small enough to ride in the log, so their answer didn't wait for the segment
+        put(loop, *store, "saves", "a", pattern(1000, 1));
+        put(loop, *store, "saves", "b", pattern(60000, 2));
+        put(loop, *store, "saves", "b", pattern(30000, 3));
+        put(loop, *store, "saves", "empty", "");
+    }
+
+    store.reset();
+
+    // A power cut can lose every byte that the segments had in the page cache
+    for (const auto &entry : std::filesystem::directory_iterator(folder.path() + "/data"))
+    {
+        std::filesystem::resize_file(entry.path(), 0);
+    }
+
+    for (int open = 0; open < 2; open++)
+    {
+        Loop loop(kLoop);
+
+        store = open_store(loop, small(folder.path()));
+
+        KAKUHOU_CHECK(*read(loop, *store, "saves", "a") == pattern(1000, 1));
+        KAKUHOU_CHECK(*read(loop, *store, "saves", "b") == pattern(30000, 3));
+        KAKUHOU_CHECK(read(loop, *store, "saves", "empty")->empty());
+
+        store.reset();
+    }
+}

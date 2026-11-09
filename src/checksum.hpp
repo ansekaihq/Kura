@@ -6,16 +6,25 @@
 #include <string>
 #include <string_view>
 
+struct evp_md_ctx_st;
+
 namespace kakuhou::detail
 {
     // CRC-32C, every chunk and every log record carries one so a flipped bit is found on read
     uint32_t crc32c(std::string_view bytes, uint32_t crc = 0);
 
     // SHA-256 in pieces, it names the content of an object
+    // OpenSSL does the work, it uses the SHA instructions of the CPU where they exist
     class Sha256
     {
     public:
         Sha256();
+
+        // Destructor
+        ~Sha256();
+
+        Sha256(Sha256 &&other) noexcept;
+        Sha256 &operator=(Sha256 &&other) noexcept;
 
         // Add bytes
         void update(std::string_view bytes);
@@ -24,12 +33,7 @@ namespace kakuhou::detail
         std::array<uint8_t, 32> finish();
 
     private:
-        void block(const uint8_t *data);
-
-        std::array<uint32_t, 8> state_;
-        std::array<uint8_t, 64> buffer_{};
-        std::size_t buffered_ = 0;
-        uint64_t length_ = 0;
+        evp_md_ctx_st *context_;
     };
 
     // Get the hex text of bytes

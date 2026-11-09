@@ -167,6 +167,9 @@ void WriterCore::flush(std::function<void(std::optional<Error>)> done)
 
             self->leases.push_back(allocation.lease);
             self->chunks.push_back({allocation.segment->id, allocation.offset + kChunkHeader, static_cast<uint32_t>(length), crc});
+
+            // Only a single small chunk can ride in the log record
+            self->inline_chunk = self->chunks.size() == 1 && length <= kInlineLimit && self->upload.empty() ? bytes : nullptr;
             self->generation = self->engine->mark_written(allocation.segment->id);
             done(std::nullopt);
         });
@@ -203,8 +206,8 @@ void WriterCore::finish(Callback<ObjectInfo> callback)
             return;
         }
 
-        // The chunks reach the disk before the record that points to them
-        self->engine->sync_data(*self->loop, self->generation, [self, callback](std::expected<void, Error> synced)
+        // The chunks reach the disk before the record that points to them, a small object carries its chunk in the record instead
+        self->engine->sync_data(*self->loop, self->inline_chunk ? 0 : self->generation, [self, callback](std::expected<void, Error> synced)
         {
             if (self->dropped)
             {
@@ -252,7 +255,7 @@ void WriterCore::finish(Callback<ObjectInfo> callback)
             object.info.metadata = self->options.metadata;
             object.info.created_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
             object.chunks = self->chunks;
-            self->engine->commit_put(*self->loop, std::move(object), answer);
+            self->engine->commit_put(*self->loop, std::move(object), answer, self->inline_chunk);
         });
     });
 }
