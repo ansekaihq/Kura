@@ -1,9 +1,9 @@
 find_package(Threads REQUIRED)
 
 # Every file is one executable and one test
-function(kakuhou_add_test name source)
+function(kura_add_test name source)
     add_executable(${name} ${source} support.cpp)
-    target_link_libraries(${name} PRIVATE kakuhou Threads::Threads)
+    target_link_libraries(${name} PRIVATE kura Threads::Threads)
     target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../src)
     target_compile_options(${name} PRIVATE -Wall -Wextra)
 
@@ -11,9 +11,9 @@ function(kakuhou_add_test name source)
     set_tests_properties(${name} PROPERTIES TIMEOUT 300)
 endfunction()
 
-kakuhou_add_test(checksum_test checksum_test.cpp)
-kakuhou_add_test(store_test store_test.cpp)
-kakuhou_add_test(crash_test crash_test.cpp)
+kura_add_test(checksum_test checksum_test.cpp)
+kura_add_test(store_test store_test.cpp)
+kura_add_test(crash_test crash_test.cpp)
 
 # A power cut needs a file system that can forget what wasn't synced, FUSE gives one without root
 find_package(PkgConfig)
@@ -27,7 +27,7 @@ if(FUSE3_FOUND)
     target_link_libraries(powercut_fs PRIVATE PkgConfig::FUSE3)
     target_compile_options(powercut_fs PRIVATE -Wall -Wextra)
 
-    kakuhou_add_test(power_test power_test.cpp)
-    target_compile_definitions(power_test PRIVATE KAKUHOU_POWERCUT_FS="$<TARGET_FILE:powercut_fs>")
+    kura_add_test(power_test power_test.cpp)
+    target_compile_definitions(power_test PRIVATE KURA_POWERCUT_FS="$<TARGET_FILE:powercut_fs>")
     add_dependencies(power_test powercut_fs)
 endif()

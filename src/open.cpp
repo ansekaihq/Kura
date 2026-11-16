@@ -8,20 +8,20 @@
 /**
  * Usings
  */
-using kakuhou::Callback;
-using kakuhou::Error;
-using kakuhou::Options;
-using kakuhou::detail::Engine;
-using kakuhou::detail::LogFile;
-using kakuhou::detail::Segment;
-using kagune::fs::File;
+using kura::Callback;
+using kura::Error;
+using kura::Options;
+using kura::detail::Engine;
+using kura::detail::LogFile;
+using kura::detail::Segment;
+using tsunagi::fs::File;
 
-namespace kakuhou::detail
+namespace kura::detail
 {
     // Opening is a chain of steps on one loop, this keeps what they share
     struct OpenTask : std::enable_shared_from_this<OpenTask>
     {
-        kagune::Loop *loop;
+        tsunagi::Loop *loop;
         std::shared_ptr<Engine> engine;
         Callback<std::shared_ptr<Engine>> callback;
         std::vector<std::pair<uint32_t, std::string>> segments;
@@ -48,7 +48,7 @@ namespace kakuhou::detail
 
             paths.erase(paths.begin());
 
-            kagune::fs::make_directory(*loop, path, [self = shared_from_this(), paths](kagune::fs::DoneResult made)
+            tsunagi::fs::make_directory(*loop, path, [self = shared_from_this(), paths](tsunagi::fs::DoneResult made)
             {
                 if (!made && made.error() != std::errc::file_exists)
                 {
@@ -76,7 +76,7 @@ namespace kakuhou::detail
 
         void open_folder(const std::string &path, void (*keep)(Engine &, File), std::function<void()> next)
         {
-            File::open(*loop, path, {.directory = true}, [self = shared_from_this(), keep, next](kagune::fs::OpenResult opened)
+            File::open(*loop, path, {.directory = true}, [self = shared_from_this(), keep, next](tsunagi::fs::OpenResult opened)
             {
                 if (!opened)
                 {
@@ -143,7 +143,7 @@ namespace kakuhou::detail
 
             auto [id, path] = segments[index];
 
-            kagune::fs::status(*loop, path, [self = shared_from_this(), index, id, path](kagune::fs::StatusResult status)
+            tsunagi::fs::status(*loop, path, [self = shared_from_this(), index, id, path](tsunagi::fs::StatusResult status)
             {
                 if (!status)
                 {
@@ -151,7 +151,7 @@ namespace kakuhou::detail
                     return;
                 }
 
-                File::open(*self->loop, path, {.read = true, .write = true}, [self, index, id, path, size = status->size](kagune::fs::OpenResult opened)
+                File::open(*self->loop, path, {.read = true, .write = true}, [self, index, id, path, size = status->size](tsunagi::fs::OpenResult opened)
                 {
                     if (!opened)
                     {
@@ -214,7 +214,7 @@ namespace kakuhou::detail
 
             read_whole(path, [self = shared_from_this(), index, number, path](std::string bytes)
             {
-                File::open(*self->loop, path, {.read = true, .write = true}, [self, index, number, path, bytes = std::move(bytes)](kagune::fs::OpenResult opened)
+                File::open(*self->loop, path, {.read = true, .write = true}, [self, index, number, path, bytes = std::move(bytes)](tsunagi::fs::OpenResult opened)
                 {
                     if (!opened)
                     {
@@ -261,7 +261,7 @@ namespace kakuhou::detail
             auto file = std::make_shared<File>(*loop, segment->second->file.fd(), false);
             auto target = segment->second;
 
-            file->write(repairs[index].offset, repairs[index].bytes, [self = shared_from_this(), file, target, index](kagune::fs::IoResult written)
+            file->write(repairs[index].offset, repairs[index].bytes, [self = shared_from_this(), file, target, index](tsunagi::fs::IoResult written)
             {
                 if (!written)
                 {
@@ -293,7 +293,7 @@ namespace kakuhou::detail
 
             repaired.erase(repaired.begin());
 
-            file->sync([self = shared_from_this(), file](kagune::fs::DoneResult synced)
+            file->sync([self = shared_from_this(), file](tsunagi::fs::DoneResult synced)
             {
                 if (!synced)
                 {
@@ -329,7 +329,7 @@ namespace kakuhou::detail
 
         void read_whole(const std::string &path, std::function<void(std::string)> next)
         {
-            kagune::fs::status(*loop, path, [self = shared_from_this(), path, next](kagune::fs::StatusResult status)
+            tsunagi::fs::status(*loop, path, [self = shared_from_this(), path, next](tsunagi::fs::StatusResult status)
             {
                 if (!status)
                 {
@@ -337,7 +337,7 @@ namespace kakuhou::detail
                     return;
                 }
 
-                File::open(*self->loop, path, {}, [self, next, size = status->size](kagune::fs::OpenResult opened)
+                File::open(*self->loop, path, {}, [self, next, size = status->size](tsunagi::fs::OpenResult opened)
                 {
                     if (!opened)
                     {
@@ -348,7 +348,7 @@ namespace kakuhou::detail
                     auto file = std::make_shared<File>(std::move(*opened));
                     auto bytes = std::make_shared<std::string>(size, '\0');
 
-                    file->read(0, *bytes, [self, file, bytes, next](kagune::fs::IoResult read)
+                    file->read(0, *bytes, [self, file, bytes, next](tsunagi::fs::IoResult read)
                     {
                         if (!read || *read != bytes->size())
                         {
@@ -362,12 +362,12 @@ namespace kakuhou::detail
             });
         }
     };
-} // namespace kakuhou::detail
+} // namespace kura::detail
 
 /**
  * Open the folder and read what is there
  */
-void Engine::open(kagune::Loop &loop, Options options, Callback<std::shared_ptr<Engine>> callback)
+void Engine::open(tsunagi::Loop &loop, Options options, Callback<std::shared_ptr<Engine>> callback)
 {
     if (options.path.empty() || options.chunk_size == 0 || options.segment_size < options.chunk_size + kChunkHeader)
     {

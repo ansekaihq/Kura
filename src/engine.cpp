@@ -2,7 +2,7 @@
 
 #include "encoding.hpp"
 
-#include "kagune/core/timer.hpp"
+#include "tsunagi/core/timer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -15,33 +15,33 @@
 /**
  * Usings
  */
-using kakuhou::Callback;
-using kakuhou::Change;
-using kakuhou::ChangeKind;
-using kakuhou::CompactResult;
-using kakuhou::DoneCallback;
-using kakuhou::Error;
-using kakuhou::ListPage;
-using kakuhou::ObjectInfo;
-using kakuhou::Options;
-using kakuhou::PutOptions;
-using kakuhou::Stats;
-using kakuhou::detail::Allocation;
-using kakuhou::detail::Decoder;
-using kakuhou::detail::Encoder;
-using kakuhou::detail::Engine;
-using kakuhou::detail::Lease;
-using kakuhou::detail::Location;
-using kakuhou::detail::LogFile;
-using kakuhou::detail::Object;
-using kakuhou::detail::Part;
-using kakuhou::detail::RecordType;
-using kakuhou::detail::Relocation;
-using kakuhou::detail::Segment;
-using kakuhou::detail::SyncState;
-using kakuhou::detail::Upload;
-using kagune::fs::File;
-using kagune::fs::IoResult;
+using kura::Callback;
+using kura::Change;
+using kura::ChangeKind;
+using kura::CompactResult;
+using kura::DoneCallback;
+using kura::Error;
+using kura::ListPage;
+using kura::ObjectInfo;
+using kura::Options;
+using kura::PutOptions;
+using kura::Stats;
+using kura::detail::Allocation;
+using kura::detail::Decoder;
+using kura::detail::Encoder;
+using kura::detail::Engine;
+using kura::detail::Lease;
+using kura::detail::Location;
+using kura::detail::LogFile;
+using kura::detail::Object;
+using kura::detail::Part;
+using kura::detail::RecordType;
+using kura::detail::Relocation;
+using kura::detail::Segment;
+using kura::detail::SyncState;
+using kura::detail::Upload;
+using tsunagi::fs::File;
+using tsunagi::fs::IoResult;
 
 /**
  * Constants
@@ -226,7 +226,7 @@ namespace
         Encoder record;
 
         record.u32(static_cast<uint32_t>(body.bytes().size()));
-        record.u32(kakuhou::detail::crc32c(body.bytes()));
+        record.u32(kura::detail::crc32c(body.bytes()));
         record.bytes().append(body.bytes());
 
         return std::move(record.bytes());
@@ -242,11 +242,11 @@ namespace
             byte = static_cast<uint8_t>(device());
         }
 
-        return kakuhou::detail::to_hex(bytes.data(), bytes.size());
+        return kura::detail::to_hex(bytes.data(), bytes.size());
     }
 
     // Sync a set of FDs on a loop, the callback says if all of them worked
-    void sync_all(kagune::Loop &loop, std::vector<int> fds, std::function<void(bool)> done)
+    void sync_all(tsunagi::Loop &loop, std::vector<int> fds, std::function<void(bool)> done)
     {
         if (fds.empty())
         {
@@ -275,7 +275,7 @@ namespace
         // The callbacks point to the round, which keeps the files that run them alive
         for (auto &file : round->files)
         {
-            file->sync([round](kagune::fs::DoneResult result)
+            file->sync([round](tsunagi::fs::DoneResult result)
             {
                 round->ok = round->ok && result.has_value();
 
@@ -290,18 +290,18 @@ namespace
         }
     }
 
-    void sync_folder(kagune::Loop &loop, const File &folder, std::function<void(bool)> done)
+    void sync_folder(tsunagi::Loop &loop, const File &folder, std::function<void(bool)> done)
     {
         auto file = std::make_shared<File>(loop, folder.fd(), false);
 
-        file->sync([file, done](kagune::fs::DoneResult result) { done(result.has_value()); }, false);
+        file->sync([file, done](tsunagi::fs::DoneResult result) { done(result.has_value()); }, false);
     }
 } // namespace
 
 /**
  * Run a function on the thread of a loop
  */
-void kakuhou::detail::run_on(kagune::Loop *target, kagune::Loop *current, std::function<void()> function)
+void kura::detail::run_on(tsunagi::Loop *target, tsunagi::Loop *current, std::function<void()> function)
 {
     if (target == current)
     {
@@ -321,14 +321,14 @@ Engine::Engine(Options options) : options_(std::move(options))
 {
     std::mutex ready_mutex;
     std::condition_variable ready;
-    kagune::Loop *started = nullptr;
+    tsunagi::Loop *started = nullptr;
 
     sync_thread_ = std::thread([&]
     {
-        kagune::Loop loop({.entries = 64});
+        tsunagi::Loop loop({.entries = 64});
 
         // A post doesn't keep run() going, the timer does
-        kagune::Timer keep(loop);
+        tsunagi::Timer keep(loop);
 
         keep.every(std::chrono::hours(1), [] {});
 
@@ -353,7 +353,7 @@ Engine::Engine(Options options) : options_(std::move(options))
  */
 Engine::~Engine()
 {
-    kagune::Loop *loop = sync_loop_;
+    tsunagi::Loop *loop = sync_loop_;
 
     loop->post([loop] { loop->stop(); });
 
@@ -638,7 +638,7 @@ void Engine::put_object(Object object, uint64_t sequence)
 /**
  * Check, write to the log, apply, and answer
  */
-void Engine::commit(kagune::Loop &loop, RecordType type, std::string payload, Check check, std::function<void()> after_apply, DoneCallback callback,
+void Engine::commit(tsunagi::Loop &loop, RecordType type, std::string payload, Check check, std::function<void()> after_apply, DoneCallback callback,
                     uint64_t inline_bytes)
 {
     std::shared_ptr<LogFile> log;
@@ -731,7 +731,7 @@ void Engine::commit(kagune::Loop &loop, RecordType type, std::string payload, Ch
 /**
  * Wait until the log is on the disk up to a place
  */
-void Engine::request_log_sync(kagune::Loop &loop, uint64_t end, DoneCallback callback)
+void Engine::request_log_sync(tsunagi::Loop &loop, uint64_t end, DoneCallback callback)
 {
     if (!options_.sync)
     {
@@ -772,7 +772,7 @@ void Engine::request_log_sync(kagune::Loop &loop, uint64_t end, DoneCallback cal
 /**
  * Sync the log files that got records, this is only durable up to the first record that is still in the air
  */
-void Engine::run_log_sync(kagune::Loop &loop)
+void Engine::run_log_sync(tsunagi::Loop &loop)
 {
     uint64_t target = 0;
     std::vector<int> fds;
@@ -800,7 +800,7 @@ void Engine::run_log_sync(kagune::Loop &loop)
 /**
  * Wait until written chunks are on the disk
  */
-void Engine::sync_data(kagune::Loop &loop, uint64_t generation, DoneCallback callback)
+void Engine::sync_data(tsunagi::Loop &loop, uint64_t generation, DoneCallback callback)
 {
     if (!options_.sync || generation == 0)
     {
@@ -838,7 +838,7 @@ void Engine::sync_data(kagune::Loop &loop, uint64_t generation, DoneCallback cal
     }
 }
 
-void Engine::run_data_sync(kagune::Loop &loop)
+void Engine::run_data_sync(tsunagi::Loop &loop)
 {
     uint64_t target = 0;
     std::vector<int> fds;
@@ -869,9 +869,9 @@ void Engine::run_data_sync(kagune::Loop &loop)
 /**
  * Answer the waiters that a round covered, and start the next round if someone still waits for more
  */
-void Engine::finish_sync(SyncState &state, kagune::Loop &loop, uint64_t reached, bool failed)
+void Engine::finish_sync(SyncState &state, tsunagi::Loop &loop, uint64_t reached, bool failed)
 {
-    std::vector<kakuhou::detail::SyncWaiter> ready;
+    std::vector<kura::detail::SyncWaiter> ready;
     bool again = false;
 
     {
@@ -935,7 +935,7 @@ uint64_t Engine::mark_written(uint32_t segment)
 /**
  * Get room for a chunk
  */
-void Engine::allocate(kagune::Loop &loop, uint64_t bytes, Callback<Allocation> callback)
+void Engine::allocate(tsunagi::Loop &loop, uint64_t bytes, Callback<Allocation> callback)
 {
     std::optional<Allocation> allocation;
     bool start = false;
@@ -986,7 +986,7 @@ void Engine::allocate(kagune::Loop &loop, uint64_t bytes, Callback<Allocation> c
 /**
  * Start a new segment, writers that wait continue on their own loops
  */
-void Engine::open_segment(kagune::Loop &loop)
+void Engine::open_segment(tsunagi::Loop &loop)
 {
     uint32_t id = 0;
 
@@ -999,11 +999,11 @@ void Engine::open_segment(kagune::Loop &loop)
     std::string path = options_.path + "/data/" + hex_name(id, 8, ".seg");
     auto self = shared_from_this();
 
-    File::open(loop, path, {.read = true, .write = true, .create = true, .exclusive = true}, [self, &loop, id, path](kagune::fs::OpenResult opened)
+    File::open(loop, path, {.read = true, .write = true, .create = true, .exclusive = true}, [self, &loop, id, path](tsunagi::fs::OpenResult opened)
     {
         auto answer = [self, &loop](bool ok)
         {
-            std::vector<std::pair<kagune::Loop *, std::function<void(bool)>>> waiters;
+            std::vector<std::pair<tsunagi::Loop *, std::function<void(bool)>>> waiters;
 
             {
                 std::scoped_lock lock(self->mutex_);
@@ -1046,7 +1046,7 @@ void Engine::open_segment(kagune::Loop &loop)
 /**
  * Start a new log file
  */
-void Engine::open_log(kagune::Loop &loop, std::function<void(bool)> done)
+void Engine::open_log(tsunagi::Loop &loop, std::function<void(bool)> done)
 {
     uint64_t number = 0;
 
@@ -1059,7 +1059,7 @@ void Engine::open_log(kagune::Loop &loop, std::function<void(bool)> done)
     std::string path = options_.path + "/log/" + hex_name(number, 16, ".log");
     auto self = shared_from_this();
 
-    File::open(loop, path, {.read = true, .write = true, .create = true, .exclusive = true}, [self, &loop, number, path, done](kagune::fs::OpenResult opened)
+    File::open(loop, path, {.read = true, .write = true, .create = true, .exclusive = true}, [self, &loop, number, path, done](tsunagi::fs::OpenResult opened)
     {
         if (!opened)
         {
@@ -1087,7 +1087,7 @@ void Engine::open_log(kagune::Loop &loop, std::function<void(bool)> done)
 /**
  * Create a bucket
  */
-void Engine::create_bucket(kagune::Loop &loop, std::string name, DoneCallback callback)
+void Engine::create_bucket(tsunagi::Loop &loop, std::string name, DoneCallback callback)
 {
     if (!valid_bucket(name))
     {
@@ -1108,7 +1108,7 @@ void Engine::create_bucket(kagune::Loop &loop, std::string name, DoneCallback ca
 /**
  * Drop a bucket
  */
-void Engine::drop_bucket(kagune::Loop &loop, std::string name, DoneCallback callback)
+void Engine::drop_bucket(tsunagi::Loop &loop, std::string name, DoneCallback callback)
 {
     Encoder payload;
 
@@ -1146,7 +1146,7 @@ std::vector<std::string> Engine::buckets() const
 /**
  * Start writing an object
  */
-std::expected<kakuhou::ObjectWriter, Error> Engine::put(kagune::Loop &loop, std::string bucket, std::string key, PutOptions options)
+std::expected<kura::ObjectWriter, Error> Engine::put(tsunagi::Loop &loop, std::string bucket, std::string key, PutOptions options)
 {
     if (!valid_key(key) || !valid_options(options))
     {
@@ -1176,7 +1176,7 @@ std::expected<kakuhou::ObjectWriter, Error> Engine::put(kagune::Loop &loop, std:
 /**
  * Start writing a part
  */
-std::expected<kakuhou::ObjectWriter, Error> Engine::put_part(kagune::Loop &loop, std::string upload, uint32_t number)
+std::expected<kura::ObjectWriter, Error> Engine::put_part(tsunagi::Loop &loop, std::string upload, uint32_t number)
 {
     if (number == 0)
     {
@@ -1210,7 +1210,7 @@ std::expected<kakuhou::ObjectWriter, Error> Engine::put_part(kagune::Loop &loop,
 /**
  * Make an object visible
  */
-void Engine::commit_put(kagune::Loop &loop, Object object, Callback<ObjectInfo> callback, std::shared_ptr<std::string> inline_chunk)
+void Engine::commit_put(tsunagi::Loop &loop, Object object, Callback<ObjectInfo> callback, std::shared_ptr<std::string> inline_chunk)
 {
     Encoder payload;
     auto result = std::make_shared<ObjectInfo>();
@@ -1243,7 +1243,7 @@ void Engine::commit_put(kagune::Loop &loop, Object object, Callback<ObjectInfo> 
 /**
  * Make a part visible
  */
-void Engine::commit_part(kagune::Loop &loop, std::string upload, uint32_t number, Part part, Callback<ObjectInfo> callback)
+void Engine::commit_part(tsunagi::Loop &loop, std::string upload, uint32_t number, Part part, Callback<ObjectInfo> callback)
 {
     Encoder payload;
     ObjectInfo info;
@@ -1273,7 +1273,7 @@ void Engine::commit_part(kagune::Loop &loop, std::string upload, uint32_t number
 /**
  * Start reading an object
  */
-std::expected<kakuhou::ObjectReader, Error> Engine::get(kagune::Loop &loop, std::string_view bucket_name, std::string_view key, std::optional<Range> range)
+std::expected<kura::ObjectReader, Error> Engine::get(tsunagi::Loop &loop, std::string_view bucket_name, std::string_view key, std::optional<Range> range)
 {
     auto core = std::make_shared<ReaderCore>();
 
@@ -1360,7 +1360,7 @@ std::expected<ObjectInfo, Error> Engine::head(std::string_view bucket_name, std:
 /**
  * Delete an object
  */
-void Engine::remove(kagune::Loop &loop, std::string bucket, std::string key, DoneCallback callback)
+void Engine::remove(tsunagi::Loop &loop, std::string bucket, std::string key, DoneCallback callback)
 {
     Encoder payload;
 
@@ -1419,7 +1419,7 @@ std::expected<ListPage, Error> Engine::list(std::string_view bucket_name, std::s
 /**
  * Start an upload in parts
  */
-void Engine::begin_upload(kagune::Loop &loop, std::string bucket, std::string key, PutOptions options, Callback<std::string> callback)
+void Engine::begin_upload(tsunagi::Loop &loop, std::string bucket, std::string key, PutOptions options, Callback<std::string> callback)
 {
     if (!valid_key(key) || !valid_options(options))
     {
@@ -1453,7 +1453,7 @@ void Engine::begin_upload(kagune::Loop &loop, std::string bucket, std::string ke
 /**
  * Join the parts into one object
  */
-void Engine::complete_upload(kagune::Loop &loop, std::string upload_id, std::vector<uint32_t> numbers, Callback<ObjectInfo> callback)
+void Engine::complete_upload(tsunagi::Loop &loop, std::string upload_id, std::vector<uint32_t> numbers, Callback<ObjectInfo> callback)
 {
     Object object;
     std::optional<Error> refused;
@@ -1566,7 +1566,7 @@ void Engine::complete_upload(kagune::Loop &loop, std::string upload_id, std::vec
 /**
  * Forget an upload
  */
-void Engine::abort_upload(kagune::Loop &loop, std::string upload, DoneCallback callback)
+void Engine::abort_upload(tsunagi::Loop &loop, std::string upload, DoneCallback callback)
 {
     Encoder payload;
 
@@ -1802,7 +1802,7 @@ void Engine::replay(std::string_view bytes, LogFile &log)
 /**
  * Take a snapshot when the log grew enough
  */
-void Engine::maybe_snapshot(kagune::Loop &loop)
+void Engine::maybe_snapshot(tsunagi::Loop &loop)
 {
     {
         std::scoped_lock lock(mutex_);
@@ -1819,7 +1819,7 @@ void Engine::maybe_snapshot(kagune::Loop &loop)
 /**
  * Replace the log with a snapshot
  */
-void Engine::snapshot(kagune::Loop &loop, DoneCallback callback)
+void Engine::snapshot(tsunagi::Loop &loop, DoneCallback callback)
 {
     bool busy = false;
 
@@ -1883,7 +1883,7 @@ void Engine::snapshot(kagune::Loop &loop, DoneCallback callback)
                 return;
             }
 
-            File::open(loop, temporary, {.read = true, .write = true, .create = true, .truncate = true}, [self, &loop, bytes, covered, temporary, finish](kagune::fs::OpenResult opened)
+            File::open(loop, temporary, {.read = true, .write = true, .create = true, .truncate = true}, [self, &loop, bytes, covered, temporary, finish](tsunagi::fs::OpenResult opened)
             {
                 if (!opened)
                 {
@@ -1901,7 +1901,7 @@ void Engine::snapshot(kagune::Loop &loop, DoneCallback callback)
                         return;
                     }
 
-                    file->sync([self, &loop, file, covered, temporary, finish](kagune::fs::DoneResult synced)
+                    file->sync([self, &loop, file, covered, temporary, finish](tsunagi::fs::DoneResult synced)
                     {
                         if (!synced)
                         {
@@ -1910,7 +1910,7 @@ void Engine::snapshot(kagune::Loop &loop, DoneCallback callback)
                         }
 
                         // The rename swaps the old snapshot for the new one in one step
-                        kagune::fs::rename(loop, temporary, self->options_.path + "/snapshot", [self, &loop, covered, finish](kagune::fs::DoneResult renamed)
+                        tsunagi::fs::rename(loop, temporary, self->options_.path + "/snapshot", [self, &loop, covered, finish](tsunagi::fs::DoneResult renamed)
                         {
                             if (!renamed)
                             {
@@ -1941,7 +1941,7 @@ void Engine::snapshot(kagune::Loop &loop, DoneCallback callback)
 
                                 for (const auto &log : old)
                                 {
-                                    kagune::fs::remove(loop, log->path, [](kagune::fs::DoneResult) {});
+                                    tsunagi::fs::remove(loop, log->path, [](tsunagi::fs::DoneResult) {});
                                 }
 
                                 finish({});
@@ -1954,7 +1954,7 @@ void Engine::snapshot(kagune::Loop &loop, DoneCallback callback)
     });
 }
 
-namespace kakuhou::detail
+namespace kura::detail
 {
     // Copies the live chunks out of mostly empty segments, then points the objects to the copies in one record
     struct CompactTask : std::enable_shared_from_this<CompactTask>
@@ -1970,7 +1970,7 @@ namespace kakuhou::detail
             Location to = {};
         };
 
-        kagune::Loop *loop;
+        tsunagi::Loop *loop;
         std::shared_ptr<Engine> engine;
         Callback<CompactResult> callback;
         std::vector<std::shared_ptr<Segment>> candidates;
@@ -2140,15 +2140,15 @@ namespace kakuhou::detail
 
             std::string path = removed[index]->path;
 
-            kagune::fs::remove(*loop, path, [self = shared_from_this(), removed, index, result](kagune::fs::DoneResult) { self->remove(removed, index + 1, result); });
+            tsunagi::fs::remove(*loop, path, [self = shared_from_this(), removed, index, result](tsunagi::fs::DoneResult) { self->remove(removed, index + 1, result); });
         }
     };
-} // namespace kakuhou::detail
+} // namespace kura::detail
 
 /**
  * Rewrite segments that are mostly garbage
  */
-void Engine::compact(kagune::Loop &loop, double live_below, Callback<CompactResult> callback)
+void Engine::compact(tsunagi::Loop &loop, double live_below, Callback<CompactResult> callback)
 {
     auto task = std::make_shared<CompactTask>();
 

@@ -1,10 +1,10 @@
 // Measures what one store does on the disk under it, every write is acknowledged only after fsync
 // Usage: store_bench <empty folder on the disk to measure> [threads]
 
-#include "kakuhou/kakuhou.hpp"
+#include "kura/kura.hpp"
 
-#include "kagune/core/loop.hpp"
-#include "kagune/core/timer.hpp"
+#include "tsunagi/core/loop.hpp"
+#include "tsunagi/core/timer.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -30,9 +30,9 @@ namespace
     constexpr std::size_t kReadPiece = 1024 * 1024;
 
     // Turn a loop until the work is done, a post from another loop needs the timer to keep it awake
-    void drive(kagune::Loop &loop, const bool &done)
+    void drive(tsunagi::Loop &loop, const bool &done)
     {
-        kagune::Timer keep(loop);
+        tsunagi::Timer keep(loop);
 
         keep.every(std::chrono::milliseconds(1), [] {});
 
@@ -43,7 +43,7 @@ namespace
     }
 
     // Keep a number of puts in the air until all of them are acknowledged
-    void put_many(kagune::Loop &loop, kakuhou::Store &store, const std::string &prefix, int count, std::size_t size, int in_flight)
+    void put_many(tsunagi::Loop &loop, kura::Store &store, const std::string &prefix, int count, std::size_t size, int in_flight)
     {
         auto bytes = std::make_shared<std::string>(size, 'k');
         int started = 0;
@@ -60,11 +60,11 @@ namespace
 
             std::string key = prefix + std::to_string(started++);
 
-            store.put_bytes(loop, "bench", key, *bytes, {}, [&](std::expected<kakuhou::ObjectInfo, kakuhou::Error> info)
+            store.put_bytes(loop, "bench", key, *bytes, {}, [&](std::expected<kura::ObjectInfo, kura::Error> info)
             {
                 if (!info)
                 {
-                    std::fprintf(stderr, "put failed: %s\n", kakuhou::describe(info.error()));
+                    std::fprintf(stderr, "put failed: %s\n", kura::describe(info.error()));
                     std::exit(1);
                 }
 
@@ -83,7 +83,7 @@ namespace
     }
 
     // Read objects one after another in pieces
-    uint64_t read_many(kagune::Loop &loop, kakuhou::Store &store, const std::string &prefix, int count)
+    uint64_t read_many(tsunagi::Loop &loop, kura::Store &store, const std::string &prefix, int count)
     {
         std::string buffer(kReadPiece, '\0');
         uint64_t total = 0;
@@ -94,7 +94,7 @@ namespace
 
             if (!reader)
             {
-                std::fprintf(stderr, "get failed: %s\n", kakuhou::describe(reader.error()));
+                std::fprintf(stderr, "get failed: %s\n", kura::describe(reader.error()));
                 std::exit(1);
             }
 
@@ -102,11 +102,11 @@ namespace
             {
                 bool done = false;
 
-                reader->read(std::span<char>(buffer.data(), buffer.size()), [&](std::expected<std::size_t, kakuhou::Error> read)
+                reader->read(std::span<char>(buffer.data(), buffer.size()), [&](std::expected<std::size_t, kura::Error> read)
                 {
                     if (!read)
                     {
-                        std::fprintf(stderr, "read failed: %s\n", kakuhou::describe(read.error()));
+                        std::fprintf(stderr, "read failed: %s\n", kura::describe(read.error()));
                         std::exit(1);
                     }
 
@@ -122,7 +122,7 @@ namespace
     }
 
     // Run the same step on every thread with its own loop, the result is the seconds of the slowest
-    double on_threads(int threads, const std::function<void(kagune::Loop &, int)> &step)
+    double on_threads(int threads, const std::function<void(tsunagi::Loop &, int)> &step)
     {
         std::vector<std::jthread> workers;
         Clock::time_point start = Clock::now();
@@ -131,7 +131,7 @@ namespace
         {
             workers.emplace_back([&step, thread]
             {
-                kagune::Loop loop({.entries = 256});
+                tsunagi::Loop loop({.entries = 256});
 
                 step(loop, thread);
             });
@@ -152,41 +152,41 @@ int main(int argc, char **argv)
     }
 
     int threads = argc > 2 ? std::atoi(argv[2]) : 4;
-    std::shared_ptr<kakuhou::Store> store;
+    std::shared_ptr<kura::Store> store;
 
     {
-        kagune::Loop loop({.entries = 64});
+        tsunagi::Loop loop({.entries = 64});
         bool done = false;
 
         // BENCH_NOSYNC shows the ceiling of everything that isn't the disk
-        kakuhou::Store::open(loop, {.path = argv[1], .sync = std::getenv("BENCH_NOSYNC") == nullptr}, [&](std::expected<std::shared_ptr<kakuhou::Store>, kakuhou::Error> opened)
+        kura::Store::open(loop, {.path = argv[1], .sync = std::getenv("BENCH_NOSYNC") == nullptr}, [&](std::expected<std::shared_ptr<kura::Store>, kura::Error> opened)
         {
             if (!opened)
             {
-                std::fprintf(stderr, "open failed: %s\n", kakuhou::describe(opened.error()));
+                std::fprintf(stderr, "open failed: %s\n", kura::describe(opened.error()));
                 std::exit(1);
             }
 
             store = *opened;
-            opened.value()->create_bucket(loop, "bench", [&](std::expected<void, kakuhou::Error>) { done = true; });
+            opened.value()->create_bucket(loop, "bench", [&](std::expected<void, kura::Error>) { done = true; });
         });
 
         drive(loop, done);
     }
 
-    double small = on_threads(threads, [&](kagune::Loop &loop, int thread)
+    double small = on_threads(threads, [&](tsunagi::Loop &loop, int thread)
     {
         put_many(loop, *store, "small/" + std::to_string(thread) + "/", kSmallPerThread, kSmallSize, kSmallInFlight);
     });
 
-    double large = on_threads(threads, [&](kagune::Loop &loop, int thread)
+    double large = on_threads(threads, [&](tsunagi::Loop &loop, int thread)
     {
         put_many(loop, *store, "large/" + std::to_string(thread) + "/", kLargePerThread, kLargeSize, kLargeInFlight);
     });
 
     std::atomic<uint64_t> read_bytes = 0;
 
-    double read = on_threads(threads, [&](kagune::Loop &loop, int thread)
+    double read = on_threads(threads, [&](tsunagi::Loop &loop, int thread)
     {
         read_bytes += read_many(loop, *store, "large/" + std::to_string(thread) + "/", kLargePerThread);
     });

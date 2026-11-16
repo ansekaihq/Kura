@@ -9,21 +9,21 @@
 /**
  * Usings
  */
-using kakuhou::Callback;
-using kakuhou::DoneCallback;
-using kakuhou::Error;
-using kakuhou::ObjectInfo;
-using kakuhou::ObjectReader;
-using kakuhou::ObjectWriter;
-using kakuhou::detail::Allocation;
-using kakuhou::detail::Encoder;
-using kakuhou::detail::Location;
-using kakuhou::detail::Object;
-using kakuhou::detail::Part;
-using kakuhou::detail::ReaderCore;
-using kakuhou::detail::WriterCore;
-using kagune::fs::File;
-using kagune::fs::IoResult;
+using kura::Callback;
+using kura::DoneCallback;
+using kura::Error;
+using kura::ObjectInfo;
+using kura::ObjectReader;
+using kura::ObjectWriter;
+using kura::detail::Allocation;
+using kura::detail::Encoder;
+using kura::detail::Location;
+using kura::detail::Object;
+using kura::detail::Part;
+using kura::detail::ReaderCore;
+using kura::detail::WriterCore;
+using tsunagi::fs::File;
+using tsunagi::fs::IoResult;
 
 /**
  * Constants
@@ -39,9 +39,9 @@ namespace
 
     std::shared_ptr<std::string> new_chunk(std::size_t capacity)
     {
-        auto chunk = std::make_shared<std::string>(kakuhou::detail::kChunkHeader, '\0');
+        auto chunk = std::make_shared<std::string>(kura::detail::kChunkHeader, '\0');
 
-        chunk->reserve(kakuhou::detail::kChunkHeader + capacity);
+        chunk->reserve(kura::detail::kChunkHeader + capacity);
 
         return chunk;
     }

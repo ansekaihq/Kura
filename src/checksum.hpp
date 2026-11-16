@@ -8,7 +8,7 @@
 
 struct evp_md_ctx_st;
 
-namespace kakuhou::detail
+namespace kura::detail
 {
     // CRC-32C, every chunk and every log record carries one so a flipped bit is found on read
     uint32_t crc32c(std::string_view bytes, uint32_t crc = 0);
@@ -38,4 +38,4 @@ namespace kakuhou::detail
 
     // Get the hex text of bytes
     std::string to_hex(const uint8_t *bytes, std::size_t size);
-} // namespace kakuhou::detail
+} // namespace kura::detail

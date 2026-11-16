@@ -5,16 +5,16 @@
 /**
  * Usings
  */
-using kakuhou::Callback;
-using kakuhou::DoneCallback;
-using kakuhou::Error;
-using kakuhou::ObjectInfo;
-using kakuhou::Store;
+using kura::Callback;
+using kura::DoneCallback;
+using kura::Error;
+using kura::ObjectInfo;
+using kura::Store;
 
 /**
  * Get the name of an error
  */
-const char *kakuhou::describe(Error error)
+const char *kura::describe(Error error)
 {
     switch (error)
     {
@@ -60,7 +60,7 @@ Store::~Store() = default;
 /**
  * Open the store
  */
-void Store::open(kagune::Loop &loop, Options options, Callback<std::shared_ptr<Store>> callback)
+void Store::open(tsunagi::Loop &loop, Options options, Callback<std::shared_ptr<Store>> callback)
 {
     detail::Engine::open(loop, std::move(options), [callback](std::expected<std::shared_ptr<detail::Engine>, Error> engine)
     {
@@ -74,12 +74,12 @@ void Store::open(kagune::Loop &loop, Options options, Callback<std::shared_ptr<S
     });
 }
 
-void Store::create_bucket(kagune::Loop &loop, std::string_view name, DoneCallback callback)
+void Store::create_bucket(tsunagi::Loop &loop, std::string_view name, DoneCallback callback)
 {
     engine_->create_bucket(loop, std::string(name), std::move(callback));
 }
 
-void Store::drop_bucket(kagune::Loop &loop, std::string_view name, DoneCallback callback)
+void Store::drop_bucket(tsunagi::Loop &loop, std::string_view name, DoneCallback callback)
 {
     engine_->drop_bucket(loop, std::string(name), std::move(callback));
 }
@@ -89,7 +89,7 @@ std::vector<std::string> Store::buckets() const
     return engine_->buckets();
 }
 
-std::expected<kakuhou::ObjectWriter, Error> Store::put(kagune::Loop &loop, std::string_view bucket, std::string_view key, PutOptions options)
+std::expected<kura::ObjectWriter, Error> Store::put(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, PutOptions options)
 {
     return engine_->put(loop, std::string(bucket), std::string(key), std::move(options));
 }
@@ -97,7 +97,7 @@ std::expected<kakuhou::ObjectWriter, Error> Store::put(kagune::Loop &loop, std::
 /**
  * Write an object that is already in memory
  */
-void Store::put_bytes(kagune::Loop &loop, std::string_view bucket, std::string_view key, std::string bytes, PutOptions options, Callback<ObjectInfo> callback)
+void Store::put_bytes(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, std::string bytes, PutOptions options, Callback<ObjectInfo> callback)
 {
     auto writer = put(loop, bucket, key, std::move(options));
 
@@ -123,7 +123,7 @@ void Store::put_bytes(kagune::Loop &loop, std::string_view bucket, std::string_v
     });
 }
 
-std::expected<kakuhou::ObjectReader, Error> Store::get(kagune::Loop &loop, std::string_view bucket, std::string_view key, std::optional<Range> range) const
+std::expected<kura::ObjectReader, Error> Store::get(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, std::optional<Range> range) const
 {
     return engine_->get(loop, bucket, key, range);
 }
@@ -133,52 +133,52 @@ std::expected<ObjectInfo, Error> Store::head(std::string_view bucket, std::strin
     return engine_->head(bucket, key);
 }
 
-void Store::remove(kagune::Loop &loop, std::string_view bucket, std::string_view key, DoneCallback callback)
+void Store::remove(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, DoneCallback callback)
 {
     engine_->remove(loop, std::string(bucket), std::string(key), std::move(callback));
 }
 
-std::expected<kakuhou::ListPage, Error> Store::list(std::string_view bucket, std::string_view prefix, std::string_view after, std::size_t limit) const
+std::expected<kura::ListPage, Error> Store::list(std::string_view bucket, std::string_view prefix, std::string_view after, std::size_t limit) const
 {
     return engine_->list(bucket, prefix, after, limit);
 }
 
-void Store::begin_upload(kagune::Loop &loop, std::string_view bucket, std::string_view key, PutOptions options, Callback<std::string> callback)
+void Store::begin_upload(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, PutOptions options, Callback<std::string> callback)
 {
     engine_->begin_upload(loop, std::string(bucket), std::string(key), std::move(options), std::move(callback));
 }
 
-std::expected<kakuhou::ObjectWriter, Error> Store::put_part(kagune::Loop &loop, std::string_view upload, uint32_t number)
+std::expected<kura::ObjectWriter, Error> Store::put_part(tsunagi::Loop &loop, std::string_view upload, uint32_t number)
 {
     return engine_->put_part(loop, std::string(upload), number);
 }
 
-void Store::complete_upload(kagune::Loop &loop, std::string_view upload, std::vector<uint32_t> parts, Callback<ObjectInfo> callback)
+void Store::complete_upload(tsunagi::Loop &loop, std::string_view upload, std::vector<uint32_t> parts, Callback<ObjectInfo> callback)
 {
     engine_->complete_upload(loop, std::string(upload), std::move(parts), std::move(callback));
 }
 
-void Store::abort_upload(kagune::Loop &loop, std::string_view upload, DoneCallback callback)
+void Store::abort_upload(tsunagi::Loop &loop, std::string_view upload, DoneCallback callback)
 {
     engine_->abort_upload(loop, std::string(upload), std::move(callback));
 }
 
-std::expected<std::vector<kakuhou::Change>, Error> Store::changes(uint64_t after, std::size_t limit) const
+std::expected<std::vector<kura::Change>, Error> Store::changes(uint64_t after, std::size_t limit) const
 {
     return engine_->changes(after, limit);
 }
 
-void Store::compact(kagune::Loop &loop, double live_below, Callback<CompactResult> callback)
+void Store::compact(tsunagi::Loop &loop, double live_below, Callback<CompactResult> callback)
 {
     engine_->compact(loop, live_below, std::move(callback));
 }
 
-void Store::snapshot(kagune::Loop &loop, DoneCallback callback)
+void Store::snapshot(tsunagi::Loop &loop, DoneCallback callback)
 {
     engine_->snapshot(loop, std::move(callback));
 }
 
-kakuhou::Stats Store::stats() const
+kura::Stats Store::stats() const
 {
     return engine_->stats();
 }

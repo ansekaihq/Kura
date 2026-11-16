@@ -15,17 +15,17 @@
 #include <set>
 #include <sstream>
 
-using kagune::Loop;
-using kakuhou::Callback;
-using kakuhou::CompactResult;
-using kakuhou::Error;
-using kakuhou::Options;
-using kakuhou::Store;
-using kakuhou::test::open_store;
-using kakuhou::test::pattern;
-using kakuhou::test::read;
-using kakuhou::test::TempFolder;
-using kakuhou::test::wait;
+using tsunagi::Loop;
+using kura::Callback;
+using kura::CompactResult;
+using kura::Error;
+using kura::Options;
+using kura::Store;
+using kura::test::open_store;
+using kura::test::pattern;
+using kura::test::read;
+using kura::test::TempFolder;
+using kura::test::wait;
 
 namespace
 {
@@ -77,7 +77,7 @@ namespace
     // The file system that plays the page cache runs in the front, the power cut is its unmount
     pid_t mount(const std::string &state, const std::string &point, unsigned seed)
     {
-        std::vector<std::string> arguments = {KAKUHOU_POWERCUT_FS, state, std::to_string(seed), point, "-f", "-s"};
+        std::vector<std::string> arguments = {KURA_POWERCUT_FS, state, std::to_string(seed), point, "-f", "-s"};
         std::vector<char *> pointers;
 
         for (auto &argument : arguments)
@@ -89,7 +89,7 @@ namespace
 
         pid_t pid = 0;
 
-        KAKUHOU_CHECK(posix_spawn(&pid, KAKUHOU_POWERCUT_FS, nullptr, nullptr, pointers.data(), environ) == 0);
+        KURA_CHECK(posix_spawn(&pid, KURA_POWERCUT_FS, nullptr, nullptr, pointers.data(), environ) == 0);
 
         // The mount is ready when the folder belongs to another file system
         for (int tries = 0; tries < 200; tries++)
@@ -102,7 +102,7 @@ namespace
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
 
-        KAKUHOU_CHECK(false);
+        KURA_CHECK(false);
         return pid;
     }
 
@@ -129,7 +129,7 @@ namespace
 
         if (store->buckets().empty())
         {
-            (void)wait<void>(loop, [&](kakuhou::DoneCallback done) { store->create_bucket(loop, "crash", done); });
+            (void)wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "crash", done); });
         }
 
         while (true)
@@ -142,7 +142,7 @@ namespace
                 // The intent comes first, the store can finish the write and die before the answer is sent
                 dprintf(out, "I %s %llu\n", key.c_str(), static_cast<unsigned long long>(version));
 
-                auto info = wait<kakuhou::ObjectInfo>(loop, [&](Callback<kakuhou::ObjectInfo> done) { store->put_bytes(loop, "crash", key, pattern(size_of(version), version), {}, done); });
+                auto info = wait<kura::ObjectInfo>(loop, [&](Callback<kura::ObjectInfo> done) { store->put_bytes(loop, "crash", key, pattern(size_of(version), version), {}, done); });
 
                 if (info)
                 {
@@ -155,7 +155,7 @@ namespace
             {
                 dprintf(out, "I %s 0\n", key.c_str());
 
-                if (wait<void>(loop, [&](kakuhou::DoneCallback done) { store->remove(loop, "crash", key, done); }))
+                if (wait<void>(loop, [&](kura::DoneCallback done) { store->remove(loop, "crash", key, done); }))
                 {
                     dprintf(out, "D %s 0\n", key.c_str());
                 }
@@ -166,13 +166,13 @@ namespace
             }
             else
             {
-                (void)wait<void>(loop, [&](kakuhou::DoneCallback done) { store->snapshot(loop, done); });
+                (void)wait<void>(loop, [&](kura::DoneCallback done) { store->snapshot(loop, done); });
             }
         }
     }
 } // namespace
 
-KAKUHOU_TEST(acknowledged_writes_survive_a_power_cut)
+KURA_TEST(acknowledged_writes_survive_a_power_cut)
 {
     TempFolder folder;
     std::string state = folder.path() + "/disk";
@@ -190,7 +190,7 @@ KAKUHOU_TEST(acknowledged_writes_survive_a_power_cut)
         pid_t daemon = mount(state, point, static_cast<unsigned>(round * 31 + 5));
         int pipe_fds[2];
 
-        KAKUHOU_CHECK(::pipe(pipe_fds) == 0);
+        KURA_CHECK(::pipe(pipe_fds) == 0);
 
         pid_t pid = ::fork();
 
@@ -243,7 +243,7 @@ KAKUHOU_TEST(acknowledged_writes_survive_a_power_cut)
         // A store that never got its bucket on the disk has nothing to check yet
         if (!std::filesystem::exists(state + "/store"))
         {
-            KAKUHOU_CHECK(answers == 0);
+            KURA_CHECK(answers == 0);
             continue;
         }
 
@@ -264,8 +264,8 @@ KAKUHOU_TEST(acknowledged_writes_survive_a_power_cut)
             if (!holds(wanted) && !(open_call && holds(unsure->second)))
             {
                 std::fprintf(stderr, "round %d key %s wanted %llu or %lld: %s\n", round, name.c_str(), static_cast<unsigned long long>(wanted),
-                             open_call ? static_cast<long long>(unsure->second) : -1LL, bytes ? "other bytes" : kakuhou::describe(bytes.error()));
-                KAKUHOU_CHECK(false);
+                             open_call ? static_cast<long long>(unsure->second) : -1LL, bytes ? "other bytes" : kura::describe(bytes.error()));
+                KURA_CHECK(false);
             }
 
             if (open_call && holds(unsure->second))
@@ -281,12 +281,12 @@ KAKUHOU_TEST(acknowledged_writes_survive_a_power_cut)
             {
                 auto bytes = read(loop, *store, "crash", object.key);
 
-                KAKUHOU_CHECK(bytes.has_value() && bytes->size() == object.size);
+                KURA_CHECK(bytes.has_value() && bytes->size() == object.size);
             }
         }
 
         std::fprintf(stderr, "round %d: %zu keys checked, %llu answers so far\n", round, expected.size(), static_cast<unsigned long long>(answers));
     }
 
-    KAKUHOU_CHECK(answers > 50);
+    KURA_CHECK(answers > 50);
 }

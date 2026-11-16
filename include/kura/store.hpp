@@ -12,12 +12,12 @@
 #include <string_view>
 #include <vector>
 
-namespace kagune
+namespace tsunagi
 {
     class Loop;
-} // namespace kagune
+} // namespace tsunagi
 
-namespace kakuhou
+namespace kura
 {
     namespace detail
     {
@@ -181,13 +181,13 @@ namespace kakuhou
         std::shared_ptr<detail::ReaderCore> core_;
     };
 
-    // An object store on one disk, the disk work runs on the Kagune loop that each call names
+    // An object store on one disk, the disk work runs on the Tsunagi loop that each call names
     // Every function can be called from any thread, with the loop of that thread, callbacks run on that loop
     class Store
     {
     public:
         // Open the store in the folder of the options, a store that crashed comes back to its last finished write
-        static void open(kagune::Loop &loop, Options options, Callback<std::shared_ptr<Store>> callback);
+        static void open(tsunagi::Loop &loop, Options options, Callback<std::shared_ptr<Store>> callback);
 
         // Destructor
         ~Store();
@@ -196,52 +196,52 @@ namespace kakuhou
         Store &operator=(const Store &) = delete;
 
         // Create a bucket, names use 3 to 63 small letters, digits, dots and dashes
-        void create_bucket(kagune::Loop &loop, std::string_view name, DoneCallback callback);
+        void create_bucket(tsunagi::Loop &loop, std::string_view name, DoneCallback callback);
 
         // Drop a bucket that has no objects
-        void drop_bucket(kagune::Loop &loop, std::string_view name, DoneCallback callback);
+        void drop_bucket(tsunagi::Loop &loop, std::string_view name, DoneCallback callback);
 
         // Get the names of the buckets
         std::vector<std::string> buckets() const;
 
         // Start writing an object, keys have 1 to 1024 bytes
-        std::expected<ObjectWriter, Error> put(kagune::Loop &loop, std::string_view bucket, std::string_view key, PutOptions options = {});
+        std::expected<ObjectWriter, Error> put(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, PutOptions options = {});
 
         // Write an object that is already in memory
-        void put_bytes(kagune::Loop &loop, std::string_view bucket, std::string_view key, std::string bytes, PutOptions options, Callback<ObjectInfo> callback);
+        void put_bytes(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, std::string bytes, PutOptions options, Callback<ObjectInfo> callback);
 
         // Start reading an object, or a part of it
-        std::expected<ObjectReader, Error> get(kagune::Loop &loop, std::string_view bucket, std::string_view key, std::optional<Range> range = std::nullopt) const;
+        std::expected<ObjectReader, Error> get(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, std::optional<Range> range = std::nullopt) const;
 
         // Get what is known about an object
         std::expected<ObjectInfo, Error> head(std::string_view bucket, std::string_view key) const;
 
         // Delete an object
-        void remove(kagune::Loop &loop, std::string_view bucket, std::string_view key, DoneCallback callback);
+        void remove(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, DoneCallback callback);
 
         // Get the objects that start with a prefix, in the order of their keys
         std::expected<ListPage, Error> list(std::string_view bucket, std::string_view prefix = {}, std::string_view after = {}, std::size_t limit = 1000) const;
 
         // Start an upload in parts, every part can come from another request
-        void begin_upload(kagune::Loop &loop, std::string_view bucket, std::string_view key, PutOptions options, Callback<std::string> callback);
+        void begin_upload(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, PutOptions options, Callback<std::string> callback);
 
         // Start writing a part, a number that comes again replaces the old part
-        std::expected<ObjectWriter, Error> put_part(kagune::Loop &loop, std::string_view upload, uint32_t number);
+        std::expected<ObjectWriter, Error> put_part(tsunagi::Loop &loop, std::string_view upload, uint32_t number);
 
         // Join the parts in this order into one object, no byte is copied
-        void complete_upload(kagune::Loop &loop, std::string_view upload, std::vector<uint32_t> parts, Callback<ObjectInfo> callback);
+        void complete_upload(tsunagi::Loop &loop, std::string_view upload, std::vector<uint32_t> parts, Callback<ObjectInfo> callback);
 
         // Forget an upload and its parts
-        void abort_upload(kagune::Loop &loop, std::string_view upload, DoneCallback callback);
+        void abort_upload(tsunagi::Loop &loop, std::string_view upload, DoneCallback callback);
 
         // Get the changes after a sequence, a replica follows these
         std::expected<std::vector<Change>, Error> changes(uint64_t after, std::size_t limit = 1000) const;
 
         // Rewrite segments that are mostly garbage, everything else keeps running meanwhile
-        void compact(kagune::Loop &loop, double live_below, Callback<CompactResult> callback);
+        void compact(tsunagi::Loop &loop, double live_below, Callback<CompactResult> callback);
 
         // Replace the log with a snapshot, so the next start reads less
-        void snapshot(kagune::Loop &loop, DoneCallback callback);
+        void snapshot(tsunagi::Loop &loop, DoneCallback callback);
 
         // Get numbers for a panel
         Stats stats() const;
@@ -251,4 +251,4 @@ namespace kakuhou
 
         std::shared_ptr<detail::Engine> engine_;
     };
-} // namespace kakuhou
+} // namespace kura

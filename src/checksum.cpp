@@ -13,7 +13,7 @@
 /**
  * Usings
  */
-using kakuhou::detail::Sha256;
+using kura::detail::Sha256;
 
 /**
  * Constants
@@ -114,7 +114,7 @@ namespace
 /**
  * CRC-32C
  */
-uint32_t kakuhou::detail::crc32c(std::string_view bytes, uint32_t crc)
+uint32_t kura::detail::crc32c(std::string_view bytes, uint32_t crc)
 {
 #if defined(__x86_64__)
     // The CPU has an instruction for exactly this polynomial, it is several times faster than the tables
@@ -177,7 +177,7 @@ std::array<uint8_t, 32> Sha256::finish()
 /**
  * Get the hex text of bytes
  */
-std::string kakuhou::detail::to_hex(const uint8_t *bytes, std::size_t size)
+std::string kura::detail::to_hex(const uint8_t *bytes, std::size_t size)
 {
     constexpr std::string_view kDigits = "0123456789abcdef";
     std::string text;

@@ -9,40 +9,40 @@
 
 namespace
 {
-    std::vector<std::pair<const char *, kakuhou::test::TestFunction>> &tests()
+    std::vector<std::pair<const char *, kura::test::TestFunction>> &tests()
     {
-        static std::vector<std::pair<const char *, kakuhou::test::TestFunction>> list;
+        static std::vector<std::pair<const char *, kura::test::TestFunction>> list;
 
         return list;
     }
 } // namespace
 
-kakuhou::test::Registration::Registration(const char *name, TestFunction function)
+kura::test::Registration::Registration(const char *name, TestFunction function)
 {
     tests().emplace_back(name, function);
 }
 
-kakuhou::test::TempFolder::TempFolder(const std::string &base)
+kura::test::TempFolder::TempFolder(const std::string &base)
 {
-    std::string pattern = base + "/kakuhou_XXXXXX";
-    KAKUHOU_CHECK(::mkdtemp(pattern.data()) != nullptr);
+    std::string pattern = base + "/kura_XXXXXX";
+    KURA_CHECK(::mkdtemp(pattern.data()) != nullptr);
     path_ = pattern;
 }
 
-kakuhou::test::TempFolder::~TempFolder()
+kura::test::TempFolder::~TempFolder()
 {
     std::filesystem::remove_all(path_);
 }
 
-const std::string &kakuhou::test::TempFolder::path() const
+const std::string &kura::test::TempFolder::path() const
 {
     return path_;
 }
 
-void kakuhou::test::drive(kagune::Loop &loop, const bool &done)
+void kura::test::drive(tsunagi::Loop &loop, const bool &done)
 {
     // A post from another loop doesn't keep a loop alive, the timer does
-    kagune::Timer keep(loop);
+    tsunagi::Timer keep(loop);
 
     keep.every(std::chrono::milliseconds(1), [] {});
 
@@ -52,25 +52,25 @@ void kakuhou::test::drive(kagune::Loop &loop, const bool &done)
     }
 }
 
-std::shared_ptr<kakuhou::Store> kakuhou::test::open_store(kagune::Loop &loop, Options options)
+std::shared_ptr<kura::Store> kura::test::open_store(tsunagi::Loop &loop, Options options)
 {
     auto store = wait<std::shared_ptr<Store>>(loop, [&](Callback<std::shared_ptr<Store>> done) { Store::open(loop, options, done); });
 
-    KAKUHOU_CHECK(store.has_value());
+    KURA_CHECK(store.has_value());
 
     return *store;
 }
 
-kakuhou::ObjectInfo kakuhou::test::put(kagune::Loop &loop, Store &store, const std::string &bucket, const std::string &key, const std::string &bytes, PutOptions options)
+kura::ObjectInfo kura::test::put(tsunagi::Loop &loop, Store &store, const std::string &bucket, const std::string &key, const std::string &bytes, PutOptions options)
 {
     auto info = wait<ObjectInfo>(loop, [&](Callback<ObjectInfo> done) { store.put_bytes(loop, bucket, key, bytes, options, done); });
 
-    KAKUHOU_CHECK(info.has_value());
+    KURA_CHECK(info.has_value());
 
     return *info;
 }
 
-std::expected<std::string, kakuhou::Error> kakuhou::test::read(kagune::Loop &loop, Store &store, const std::string &bucket, const std::string &key, std::optional<Range> range, std::size_t piece)
+std::expected<std::string, kura::Error> kura::test::read(tsunagi::Loop &loop, Store &store, const std::string &bucket, const std::string &key, std::optional<Range> range, std::size_t piece)
 {
     auto reader = store.get(loop, bucket, key, range);
 
@@ -100,7 +100,7 @@ std::expected<std::string, kakuhou::Error> kakuhou::test::read(kagune::Loop &loo
     }
 }
 
-std::string kakuhou::test::pattern(std::size_t size, uint64_t seed)
+std::string kura::test::pattern(std::size_t size, uint64_t seed)
 {
     std::string bytes(size, '\0');
     uint64_t state = seed * 0x9e3779b97f4a7c15ull + 1;
@@ -119,7 +119,7 @@ std::string kakuhou::test::pattern(std::size_t size, uint64_t seed)
 int main()
 {
     // A hang under a debugger stops here, so the stacks show where it waits
-    if (const char *seconds = std::getenv("KAKUHOU_WATCHDOG"))
+    if (const char *seconds = std::getenv("KURA_WATCHDOG"))
     {
         ::alarm(static_cast<unsigned>(std::atoi(seconds)));
     }

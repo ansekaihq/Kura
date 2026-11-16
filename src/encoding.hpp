@@ -6,7 +6,7 @@
 #include <string>
 #include <string_view>
 
-namespace kakuhou::detail
+namespace kura::detail
 {
     // Little endian on the disk, the same file opens on any machine
     class Encoder
@@ -123,4 +123,4 @@ namespace kakuhou::detail
         std::size_t position_ = 0;
         bool ok_ = true;
     };
-} // namespace kakuhou::detail
+} // namespace kura::detail

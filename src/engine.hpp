@@ -1,10 +1,10 @@
 #pragma once
 
 #include "checksum.hpp"
-#include "kakuhou/store.hpp"
+#include "kura/store.hpp"
 
-#include "kagune/core/loop.hpp"
-#include "kagune/fs/file.hpp"
+#include "tsunagi/core/loop.hpp"
+#include "tsunagi/fs/file.hpp"
 
 #include <array>
 #include <cstdint>
@@ -20,7 +20,7 @@
 #include <thread>
 #include <vector>
 
-namespace kakuhou::detail
+namespace kura::detail
 {
     // Magic, length and checksum before the bytes of every chunk
     inline constexpr std::size_t kChunkHeader = 12;
@@ -69,7 +69,7 @@ namespace kakuhou::detail
     {
         uint32_t id = 0;
         std::string path;
-        kagune::fs::File file;
+        tsunagi::fs::File file;
         uint64_t size = 0;        // Bytes given out, the mutex of the engine guards these numbers
         uint64_t live = 0;        // Bytes that objects and parts still point to
         uint32_t upload_refs = 0; // Chunks of parts, compaction leaves such a segment alone
@@ -93,7 +93,7 @@ namespace kakuhou::detail
     {
         uint64_t first = 0;
         std::string path;
-        kagune::fs::File file;
+        tsunagi::fs::File file;
         uint64_t size = 0;
         uint64_t last_sequence = 0;
     };
@@ -108,7 +108,7 @@ namespace kakuhou::detail
     // Waits on many loops for one fsync, so a burst of writes pays for one sync
     struct SyncWaiter
     {
-        kagune::Loop *loop;
+        tsunagi::Loop *loop;
         uint64_t need;
         DoneCallback callback;
     };
@@ -154,7 +154,7 @@ namespace kakuhou::detail
     };
 
     // Runs a function on the thread of a loop, at once if it is the current one
-    void run_on(kagune::Loop *target, kagune::Loop *current, std::function<void()> function);
+    void run_on(tsunagi::Loop *target, tsunagi::Loop *current, std::function<void()> function);
 
     class Engine : public std::enable_shared_from_this<Engine>
     {
@@ -168,42 +168,42 @@ namespace kakuhou::detail
         Engine &operator=(const Engine &) = delete;
 
         // Open the folder and read what is there
-        static void open(kagune::Loop &loop, Options options, Callback<std::shared_ptr<Engine>> callback);
+        static void open(tsunagi::Loop &loop, Options options, Callback<std::shared_ptr<Engine>> callback);
 
         const Options &options() const;
 
-        void create_bucket(kagune::Loop &loop, std::string name, DoneCallback callback);
-        void drop_bucket(kagune::Loop &loop, std::string name, DoneCallback callback);
+        void create_bucket(tsunagi::Loop &loop, std::string name, DoneCallback callback);
+        void drop_bucket(tsunagi::Loop &loop, std::string name, DoneCallback callback);
         std::vector<std::string> buckets() const;
 
-        std::expected<ObjectWriter, Error> put(kagune::Loop &loop, std::string bucket, std::string key, PutOptions options);
-        std::expected<ObjectReader, Error> get(kagune::Loop &loop, std::string_view bucket, std::string_view key, std::optional<Range> range);
+        std::expected<ObjectWriter, Error> put(tsunagi::Loop &loop, std::string bucket, std::string key, PutOptions options);
+        std::expected<ObjectReader, Error> get(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, std::optional<Range> range);
         std::expected<ObjectInfo, Error> head(std::string_view bucket, std::string_view key) const;
-        void remove(kagune::Loop &loop, std::string bucket, std::string key, DoneCallback callback);
+        void remove(tsunagi::Loop &loop, std::string bucket, std::string key, DoneCallback callback);
         std::expected<ListPage, Error> list(std::string_view bucket, std::string_view prefix, std::string_view after, std::size_t limit) const;
 
-        void begin_upload(kagune::Loop &loop, std::string bucket, std::string key, PutOptions options, Callback<std::string> callback);
-        std::expected<ObjectWriter, Error> put_part(kagune::Loop &loop, std::string upload, uint32_t number);
-        void complete_upload(kagune::Loop &loop, std::string upload, std::vector<uint32_t> parts, Callback<ObjectInfo> callback);
-        void abort_upload(kagune::Loop &loop, std::string upload, DoneCallback callback);
+        void begin_upload(tsunagi::Loop &loop, std::string bucket, std::string key, PutOptions options, Callback<std::string> callback);
+        std::expected<ObjectWriter, Error> put_part(tsunagi::Loop &loop, std::string upload, uint32_t number);
+        void complete_upload(tsunagi::Loop &loop, std::string upload, std::vector<uint32_t> parts, Callback<ObjectInfo> callback);
+        void abort_upload(tsunagi::Loop &loop, std::string upload, DoneCallback callback);
 
         std::expected<std::vector<Change>, Error> changes(uint64_t after, std::size_t limit) const;
-        void compact(kagune::Loop &loop, double live_below, Callback<CompactResult> callback);
-        void snapshot(kagune::Loop &loop, DoneCallback callback);
+        void compact(tsunagi::Loop &loop, double live_below, Callback<CompactResult> callback);
+        void snapshot(tsunagi::Loop &loop, DoneCallback callback);
         Stats stats() const;
 
         // For writers: get room for a chunk in the current segment
-        void allocate(kagune::Loop &loop, uint64_t bytes, Callback<Allocation> callback);
+        void allocate(tsunagi::Loop &loop, uint64_t bytes, Callback<Allocation> callback);
 
         // For writers: a chunk is written, the result is what sync_data has to reach
         uint64_t mark_written(uint32_t segment);
 
         // For writers: wait until written chunks are on the disk
-        void sync_data(kagune::Loop &loop, uint64_t generation, DoneCallback callback);
+        void sync_data(tsunagi::Loop &loop, uint64_t generation, DoneCallback callback);
 
         // For writers: make an object or a part visible, after its chunks are on the disk
-        void commit_put(kagune::Loop &loop, Object object, Callback<ObjectInfo> callback, std::shared_ptr<std::string> inline_chunk = nullptr);
-        void commit_part(kagune::Loop &loop, std::string upload, uint32_t number, Part part, Callback<ObjectInfo> callback);
+        void commit_put(tsunagi::Loop &loop, Object object, Callback<ObjectInfo> callback, std::shared_ptr<std::string> inline_chunk = nullptr);
+        void commit_part(tsunagi::Loop &loop, std::string upload, uint32_t number, Part part, Callback<ObjectInfo> callback);
 
         // For leases
         void release(Segment &segment);
@@ -213,7 +213,7 @@ namespace kakuhou::detail
 
         // Check, write to the log, apply, and answer when the log is on the disk
         // The check, the sequence and the apply happen under one lock, so the log and the memory always agree
-        void commit(kagune::Loop &loop, RecordType type, std::string payload, Check check, std::function<void()> after_apply, DoneCallback callback,
+        void commit(tsunagi::Loop &loop, RecordType type, std::string payload, Check check, std::function<void()> after_apply, DoneCallback callback,
                     uint64_t inline_bytes = 0);
 
         // Change the memory by a record, the log replay uses the same function
@@ -222,16 +222,16 @@ namespace kakuhou::detail
         void count_chunks(const std::vector<Location> &chunks, int64_t sign, bool upload);
         void put_object(Object object, uint64_t sequence);
         void remember(ChangeKind kind, uint64_t sequence, const std::string &bucket, const std::string &key);
-        void request_log_sync(kagune::Loop &loop, uint64_t end, DoneCallback callback);
-        void run_data_sync(kagune::Loop &loop);
-        void run_log_sync(kagune::Loop &loop);
-        void finish_sync(SyncState &state, kagune::Loop &loop, uint64_t reached, bool failed);
-        void open_segment(kagune::Loop &loop);
-        void open_log(kagune::Loop &loop, std::function<void(bool)> done);
+        void request_log_sync(tsunagi::Loop &loop, uint64_t end, DoneCallback callback);
+        void run_data_sync(tsunagi::Loop &loop);
+        void run_log_sync(tsunagi::Loop &loop);
+        void finish_sync(SyncState &state, tsunagi::Loop &loop, uint64_t reached, bool failed);
+        void open_segment(tsunagi::Loop &loop);
+        void open_log(tsunagi::Loop &loop, std::function<void(bool)> done);
         std::string encode_snapshot() const;
         bool decode_snapshot(std::string_view bytes);
         void replay(std::string_view bytes, LogFile &log);
-        void maybe_snapshot(kagune::Loop &loop);
+        void maybe_snapshot(tsunagi::Loop &loop);
 
         friend struct OpenTask;
         friend struct CompactTask;
@@ -253,7 +253,7 @@ namespace kakuhou::detail
         std::map<uint32_t, std::shared_ptr<Segment>> segments_;
         std::shared_ptr<Segment> current_;
         bool opening_segment_ = false;
-        std::vector<std::pair<kagune::Loop *, std::function<void(bool)>>> room_waiters_; // Writers that wait for a new segment
+        std::vector<std::pair<tsunagi::Loop *, std::function<void(bool)>>> room_waiters_; // Writers that wait for a new segment
         uint32_t next_segment_ = 1;
         std::vector<std::shared_ptr<LogFile>> logs_;
         std::shared_ptr<LogFile> log_;
@@ -267,13 +267,13 @@ namespace kakuhou::detail
         std::vector<Repair> repairs_; // Filled by a replay, the open writes them before anything else
         uint64_t log_since_snapshot_ = 0;
         bool snapshotting_ = false;
-        std::unique_ptr<kagune::fs::File> root_folder_;
-        std::unique_ptr<kagune::fs::File> data_folder_;
-        std::unique_ptr<kagune::fs::File> log_folder_;
+        std::unique_ptr<tsunagi::fs::File> root_folder_;
+        std::unique_ptr<tsunagi::fs::File> data_folder_;
+        std::unique_ptr<tsunagi::fs::File> log_folder_;
 
         // Rounds of fsync run on a loop of their own, a loop of a caller can stop turning when its own work is done
         // and a round that it started would then never answer the waiters of the other loops
-        kagune::Loop *sync_loop_ = nullptr;
+        tsunagi::Loop *sync_loop_ = nullptr;
         std::thread sync_thread_;
 
         // Durability
@@ -288,7 +288,7 @@ namespace kakuhou::detail
     struct WriterCore : std::enable_shared_from_this<WriterCore>
     {
         std::shared_ptr<Engine> engine;
-        kagune::Loop *loop = nullptr;
+        tsunagi::Loop *loop = nullptr;
         bool dropped = false;
         bool busy = false;
         bool finished = false;
@@ -315,7 +315,7 @@ namespace kakuhou::detail
     struct ReaderCore : std::enable_shared_from_this<ReaderCore>
     {
         std::shared_ptr<Engine> engine;
-        kagune::Loop *loop = nullptr;
+        tsunagi::Loop *loop = nullptr;
         bool dropped = false;
         bool busy = false;
 
@@ -331,4 +331,4 @@ namespace kakuhou::detail
 
         void read(std::span<char> buffer, Callback<std::size_t> callback);
     };
-} // namespace kakuhou::detail
+} // namespace kura::detail

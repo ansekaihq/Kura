@@ -1,9 +1,9 @@
 #pragma once
 
-#include "kakuhou/kakuhou.hpp"
+#include "kura/kura.hpp"
 
-#include "kagune/core/loop.hpp"
-#include "kagune/core/timer.hpp"
+#include "tsunagi/core/loop.hpp"
+#include "tsunagi/core/timer.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -14,7 +14,7 @@
 #include <string>
 
 // Stop the test binary if the condition is false, it also works in release builds
-#define KAKUHOU_CHECK(condition)                                                                \
+#define KURA_CHECK(condition)                                                                \
     do                                                                                          \
     {                                                                                           \
         if (!(condition))                                                                       \
@@ -25,12 +25,12 @@
     } while (false)
 
 // Define a test, it runs from main of support.cpp
-#define KAKUHOU_TEST(name)                                               \
+#define KURA_TEST(name)                                               \
     static void name();                                                  \
-    static kakuhou::test::Registration name##_registration(#name, name); \
+    static kura::test::Registration name##_registration(#name, name); \
     static void name()
 
-namespace kakuhou::test
+namespace kura::test
 {
     using TestFunction = void (*)();
 
@@ -55,11 +55,11 @@ namespace kakuhou::test
     };
 
     // Turn the loop until the flag is set, another loop can be the one that sets it
-    void drive(kagune::Loop &loop, const bool &done);
+    void drive(tsunagi::Loop &loop, const bool &done);
 
     // Run a call that answers through a callback and wait for the answer
     template <typename Value>
-    std::expected<Value, Error> wait(kagune::Loop &loop, std::function<void(Callback<Value>)> call)
+    std::expected<Value, Error> wait(tsunagi::Loop &loop, std::function<void(Callback<Value>)> call)
     {
         std::optional<std::expected<Value, Error>> result;
         bool done = false;
@@ -76,14 +76,14 @@ namespace kakuhou::test
     }
 
     // Open a store in a folder
-    std::shared_ptr<Store> open_store(kagune::Loop &loop, Options options);
+    std::shared_ptr<Store> open_store(tsunagi::Loop &loop, Options options);
 
     // Write an object and wait
-    ObjectInfo put(kagune::Loop &loop, Store &store, const std::string &bucket, const std::string &key, const std::string &bytes, PutOptions options = {});
+    ObjectInfo put(tsunagi::Loop &loop, Store &store, const std::string &bucket, const std::string &key, const std::string &bytes, PutOptions options = {});
 
     // Read an object, or a part of it, in pieces of a size
-    std::expected<std::string, Error> read(kagune::Loop &loop, Store &store, const std::string &bucket, const std::string &key, std::optional<Range> range = std::nullopt, std::size_t piece = 4096);
+    std::expected<std::string, Error> read(tsunagi::Loop &loop, Store &store, const std::string &bucket, const std::string &key, std::optional<Range> range = std::nullopt, std::size_t piece = 4096);
 
     // Bytes that are different for every seed
     std::string pattern(std::size_t size, uint64_t seed);
-} // namespace kakuhou::test
+} // namespace kura::test
