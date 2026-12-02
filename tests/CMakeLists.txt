@@ -14,6 +14,7 @@ endfunction()
 kura_add_test(checksum_test checksum_test.cpp)
 kura_add_test(store_test store_test.cpp)
 kura_add_test(crash_test crash_test.cpp)
+kura_add_test(disk_full_test disk_full_test.cpp)
 
 # A power cut needs a file system that can forget what wasn't synced, FUSE gives one without root
 find_package(PkgConfig)

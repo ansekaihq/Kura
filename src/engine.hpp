@@ -4,6 +4,7 @@
 #include "kura/store.hpp"
 
 #include "tsunagi/core/loop.hpp"
+#include "tsunagi/core/timer.hpp"
 #include "tsunagi/fs/file.hpp"
 
 #include <array>
@@ -96,6 +97,21 @@ namespace kura::detail
         tsunagi::fs::File file;
         uint64_t size = 0;
         uint64_t last_sequence = 0;
+    };
+
+    // A record on its way to the log; one that failed, like on a full disk, is written again at the same place
+    struct LogWrite
+    {
+        std::shared_ptr<tsunagi::fs::File> file;
+        std::shared_ptr<std::string> record;
+        std::shared_ptr<LogFile> log;
+        uint64_t file_offset = 0;
+        uint64_t start = 0;
+        uint64_t end = 0;
+        tsunagi::Loop *loop = nullptr;
+        DoneCallback callback;
+        int tries = 0;
+        std::unique_ptr<tsunagi::Timer> timer;
     };
 
     struct Allocation
@@ -216,6 +232,10 @@ namespace kura::detail
         void commit(tsunagi::Loop &loop, RecordType type, std::string payload, Check check, std::function<void()> after_apply, DoneCallback callback,
                     uint64_t inline_bytes = 0);
 
+        // Write a record of the log, and what came of it: the sync, a try again a little later, or the end of the store
+        void write_log(std::shared_ptr<LogWrite> job);
+        void logged(std::shared_ptr<LogWrite> job, bool written);
+
         // Change the memory by a record, the log replay uses the same function
         void apply(RecordType type, uint64_t sequence, std::string_view payload);
 
@@ -262,7 +282,9 @@ namespace kura::detail
         uint64_t log_position_ = 0; // Bytes of all records ever written, a record is known by its place here
         uint64_t changes_floor_ = 0; // Changes before this aren't kept
         bool compacting_ = false;
-        bool broken_ = false; // A write to the log failed, memory and disk may differ, so nothing more is written
+        bool broken_ = false; // A write to the log failed for good, memory and disk may differ, so nothing more is written
+        int stalled_ = 0;     // Records of the log that failed and wait to be written again, nothing new is taken meanwhile
+        std::set<std::shared_ptr<LogWrite>> log_retries_;
         bool replaying_ = false;
         std::vector<Repair> repairs_; // Filled by a replay, the open writes them before anything else
         uint64_t log_since_snapshot_ = 0;

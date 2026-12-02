@@ -52,6 +52,8 @@ constexpr std::size_t kRecordHeader = 8;  // Length and checksum
 constexpr std::size_t kRecordPrefix = 9;  // Type and sequence, the checksum covers them
 constexpr std::size_t kMaxKeySize = 1024;
 constexpr std::size_t kMaxMetadataSize = 2048;
+constexpr int kLogTries = 60;                                  // A record of the log that can't be written is tried this many times more,
+constexpr std::chrono::seconds kLogRetryEvery(1);              // a second apart, then the store stops taking changes until it opens again
 constexpr uint32_t kChunkMagic = 0x3148484b; // KKH1
 
 namespace
@@ -652,7 +654,7 @@ void Engine::commit(tsunagi::Loop &loop, RecordType type, std::string payload, C
     {
         std::scoped_lock lock(mutex_);
 
-        if (broken_ || !log_)
+        if (broken_ || stalled_ > 0 || !log_)
         {
             refused = Error::Io;
         }
@@ -691,40 +693,112 @@ void Engine::commit(tsunagi::Loop &loop, RecordType type, std::string payload, C
         return;
     }
 
+    auto job = std::make_shared<LogWrite>();
+
+    job->file = std::make_shared<File>(loop, log->file.fd(), false);
+    job->record = std::move(record);
+    job->log = std::move(log);
+    job->file_offset = file_offset;
+    job->start = start;
+    job->end = end;
+    job->loop = &loop;
+    job->callback = std::move(callback);
+
+    write_log(std::move(job));
+}
+
+/**
+ * Write a record of the log
+ */
+void Engine::write_log(std::shared_ptr<LogWrite> job)
+{
     auto self = shared_from_this();
-    auto file = std::make_shared<File>(loop, log->file.fd(), false);
 
-    file->write(file_offset, *record, [self, file, record, log, start, end, &loop, callback](IoResult written)
+    job->file->write(job->file_offset, *job->record, [self, job](IoResult written) { self->logged(job, written.has_value()); });
+}
+
+/**
+ * What came of a write of the log
+ */
+void Engine::logged(std::shared_ptr<LogWrite> job, bool written)
+{
+    tsunagi::Loop &loop = *job->loop;
+    bool again = false;
+
     {
-        {
-            std::scoped_lock lock(self->mutex_);
+        std::scoped_lock lock(mutex_);
 
-            self->log_writes_.erase(start);
-            self->log_written_ = self->log_writes_.empty() ? self->log_position_ : self->log_writes_.begin()->first;
-            self->dirty_logs_.insert(log);
+        // A full disk frees up: the record goes again to its place, the ones after it stay unanswered until it is there,
+        // a restart could never read past a hole in the log
+        if (!written && job->tries < kLogTries)
+        {
+            stalled_ += job->tries == 0 ? 1 : 0;
+            job->tries++;
+            log_retries_.insert(job);
+            again = true;
+        }
+        else
+        {
+            if (job->tries > 0)
+            {
+                stalled_--;
+                log_retries_.erase(job);
+            }
+
+            log_writes_.erase(job->start);
+            log_written_ = log_writes_.empty() ? log_position_ : log_writes_.begin()->first;
+            dirty_logs_.insert(job->log);
 
             // Memory has the change but the disk doesn't, writing more would build on a lie
             if (!written)
             {
-                self->broken_ = true;
+                broken_ = true;
             }
         }
+    }
 
-        if (!written)
+    if (again)
+    {
+        if (!job->timer)
         {
-            callback(fail(Error::Io));
-            return;
+            job->timer = std::make_unique<tsunagi::Timer>(loop);
         }
 
-        self->request_log_sync(loop, end, [self, &loop, callback](std::expected<void, Error> synced)
-        {
-            callback(synced);
+        std::weak_ptr<Engine> engine = weak_from_this();
+        std::weak_ptr<LogWrite> waiting = job;
 
-            if (synced)
+        job->timer->after(kLogRetryEvery, [engine, waiting]
+        {
+            auto self = engine.lock();
+            auto job = waiting.lock();
+
+            if (self && job)
             {
-                self->maybe_snapshot(loop);
+                self->write_log(job);
             }
         });
+
+        return;
+    }
+
+    if (!written)
+    {
+        // Records after the hole would be lost at a restart, none of them is answered as kept
+        finish_sync(log_sync_, loop, 0, true);
+        job->callback(fail(Error::Io));
+        return;
+    }
+
+    auto self = shared_from_this();
+
+    request_log_sync(loop, job->end, [self, &loop, callback = job->callback](std::expected<void, Error> synced)
+    {
+        callback(synced);
+
+        if (synced)
+        {
+            self->maybe_snapshot(loop);
+        }
     });
 }
 
