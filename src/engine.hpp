@@ -8,6 +8,7 @@
 #include "tsunagi/fs/file.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -23,6 +24,9 @@
 
 namespace kura::detail
 {
+    // Tests make this many fsyncs of files fail, like a disk that lost the pages it held; the store itself never sets it
+    inline std::atomic<int> failing_syncs{0};
+
     // Magic, length and checksum before the bytes of every chunk
     inline constexpr std::size_t kChunkHeader = 12;
 

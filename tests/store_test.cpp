@@ -1,3 +1,4 @@
+#include "engine.hpp"
 #include "support.hpp"
 
 #include <fcntl.h>
@@ -678,4 +679,136 @@ KURA_TEST(small_objects_survive_a_lost_segment)
 
         store.reset();
     }
+}
+
+KURA_TEST(a_segment_number_is_never_given_twice)
+{
+    TempFolder folder;
+
+    {
+        Loop loop(kLoop);
+        auto store = open_store(loop, small(folder.path()));
+
+        make_bucket(loop, *store, "saves");
+        put(loop, *store, "saves", "old", pattern(1000, 1));
+        KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->remove(loop, "saves", "old", done); }).has_value());
+    }
+
+    // After a start nothing writes into the last segment, compaction takes it whole
+    {
+        Loop loop(kLoop);
+        auto store = open_store(loop, small(folder.path()));
+        auto result = wait<CompactResult>(loop, [&](Callback<CompactResult> done) { store->compact(loop, 0.5, done); });
+
+        KURA_CHECK(result.has_value() && result->segments == 1);
+    }
+
+    // The log still carries the bytes of the old object to repair its segment: a new segment with the same number would get them over its own.
+    // A big object goes straight to the segment, no later repair writes it back
+    {
+        Loop loop(kLoop);
+        auto store = open_store(loop, small(folder.path()));
+
+        put(loop, *store, "saves", "new", pattern(200000, 2));
+    }
+
+    Loop loop(kLoop);
+    auto store = open_store(loop, small(folder.path()));
+    auto bytes = read(loop, *store, "saves", "new");
+
+    KURA_CHECK(bytes.has_value() && *bytes == pattern(200000, 2));
+}
+
+KURA_TEST(an_upload_without_its_part_still_opens)
+{
+    TempFolder folder;
+    std::string upload;
+
+    {
+        Loop loop(kLoop);
+        auto store = open_store(loop, small(folder.path()));
+
+        make_bucket(loop, *store, "assets");
+        put(loop, *store, "assets", "kept", "kept");
+        upload = *wait<std::string>(loop, [&](Callback<std::string> done) { store->begin_upload(loop, "assets", "pack.zip", {}, done); });
+
+        auto writer = store->put_part(loop, upload, 1);
+
+        KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { writer->write("a part", done); }).has_value());
+        KURA_CHECK(wait<ObjectInfo>(loop, [&](Callback<ObjectInfo> done) { writer->finish(done); }).has_value());
+    }
+
+    // The next start writes a new log, the part is completed in it
+    {
+        Loop loop(kLoop);
+        auto store = open_store(loop, small(folder.path()));
+
+        KURA_CHECK(wait<ObjectInfo>(loop, [&](Callback<ObjectInfo> done) { store->complete_upload(loop, upload, {1}, done); }).has_value());
+    }
+
+    // The record of the part breaks in the first log, a bad sector: the replay of that log ends before it, the second log names a part it never saw
+    auto first = folder.path() + "/log/0000000000000001.log";
+
+    std::filesystem::resize_file(first, std::filesystem::file_size(first) - 8);
+
+    Loop loop(kLoop);
+    auto store = open_store(loop, small(folder.path()));
+
+    KURA_CHECK(*read(loop, *store, "assets", "kept") == "kept");
+    KURA_CHECK(store->head("assets", "pack.zip").error() == Error::NotFound);
+}
+
+KURA_TEST(nothing_is_kept_after_a_failed_fsync)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    auto store = open_store(loop, {.path = folder.path(), .chunk_size = 64 * 1024, .segment_size = 1024 * 1024, .sync = true});
+
+    make_bucket(loop, *store, "saves");
+    put(loop, *store, "saves", "a", "before");
+
+    // Linux marks the pages of a failed fsync clean, the next fsync of the file says yes for bytes that never reached the disk
+    kura::detail::failing_syncs = 1;
+
+    auto failed = store->put(loop, "saves", "b");
+
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { failed->write("lost", done); }).has_value());
+    auto finished = wait<ObjectInfo>(loop, [&](Callback<ObjectInfo> done) { failed->finish(done); });
+
+    KURA_CHECK(!finished.has_value() && finished.error() == Error::Io);
+
+    // A snapshot would write what the memory holds as kept and drop the logs: it waits for the next start, which reads only what the disk has
+    auto snapshot = wait<void>(loop, [&](kura::DoneCallback done) { store->snapshot(loop, done); });
+
+    KURA_CHECK(!snapshot.has_value() && snapshot.error() == Error::Io);
+    KURA_CHECK(!std::filesystem::exists(folder.path() + "/snapshot"));
+    KURA_CHECK(kura::detail::failing_syncs == 0);
+}
+
+KURA_TEST(strange_names_in_the_folders_are_left_alone)
+{
+    TempFolder folder;
+
+    {
+        Loop loop(kLoop);
+        auto store = open_store(loop, small(folder.path()));
+
+        make_bucket(loop, *store, "saves");
+        put(loop, *store, "saves", "a", "kept");
+    }
+
+    // A copy by hand, an editor or a backup tool leaves names that look almost like those of the store
+    std::ofstream(folder.path() + "/data/zzzzzzzz.seg") << "not a segment";
+    std::ofstream(folder.path() + "/data/0000000g.seg") << "not a segment";
+    std::ofstream(folder.path() + "/data/.DS_Store") << "of a Mac";
+    std::ofstream(folder.path() + "/log/zzzzzzzzzzzzzzzz.log") << "not a log";
+    std::filesystem::create_directory(folder.path() + "/data/00000009.seg");
+
+    Loop loop(kLoop);
+    auto store = open_store(loop, small(folder.path()));
+
+    KURA_CHECK(*read(loop, *store, "saves", "a") == "kept");
+    put(loop, *store, "saves", "b", pattern(200000, 4));
+    KURA_CHECK(*read(loop, *store, "saves", "b") == pattern(200000, 4));
+    KURA_CHECK(std::filesystem::exists(folder.path() + "/data/zzzzzzzz.seg"));
 }

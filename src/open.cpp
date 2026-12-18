@@ -1,6 +1,8 @@
 #include "engine.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <charconv>
 #include <filesystem>
 #include <set>
 #include <system_error>
@@ -15,6 +17,23 @@ using kura::detail::Engine;
 using kura::detail::LogFile;
 using kura::detail::Segment;
 using tsunagi::fs::File;
+
+namespace
+{
+    // The number in a name the store gave a file: exactly so many hex digits and the ending, anything else someone left there is not of the store
+    template <typename Number> bool file_number(std::string_view name, std::size_t digits, std::string_view ending, Number &number)
+    {
+        if (name.size() != digits + ending.size() || !name.ends_with(ending) ||
+            !std::ranges::all_of(name.substr(0, digits), [](char letter) { return std::isxdigit(static_cast<unsigned char>(letter)) != 0; }))
+        {
+            return false;
+        }
+
+        auto [end, problem] = std::from_chars(name.data(), name.data() + digits, number, 16);
+
+        return problem == std::errc() && end == name.data() + digits;
+    }
+} // namespace
 
 namespace kura::detail
 {
@@ -98,20 +117,22 @@ namespace kura::detail
             for (const auto &entry : std::filesystem::directory_iterator(root + "/data", error))
             {
                 std::string name = entry.path().filename().string();
+                uint32_t id = 0;
 
-                if (name.ends_with(".seg") && name.size() == 12)
+                if (entry.is_regular_file() && file_number(name, 8, ".seg", id))
                 {
-                    segments.emplace_back(static_cast<uint32_t>(std::stoul(name.substr(0, 8), nullptr, 16)), entry.path().string());
+                    segments.emplace_back(id, entry.path().string());
                 }
             }
 
             for (const auto &entry : std::filesystem::directory_iterator(root + "/log", error))
             {
                 std::string name = entry.path().filename().string();
+                uint64_t number = 0;
 
-                if (name.ends_with(".log") && name.size() == 20)
+                if (entry.is_regular_file() && file_number(name, 16, ".log", number))
                 {
-                    logs.emplace_back(std::stoull(name.substr(0, 16), nullptr, 16), entry.path().string());
+                    logs.emplace_back(number, entry.path().string());
                 }
             }
 

@@ -279,7 +279,9 @@ namespace
         {
             file->sync([round](tsunagi::fs::DoneResult result)
             {
-                round->ok = round->ok && result.has_value();
+                bool failed = kura::detail::failing_syncs.load() > 0 && kura::detail::failing_syncs.fetch_sub(1) > 0;
+
+                round->ok = round->ok && result.has_value() && !failed;
 
                 if (--round->left == 0)
                 {
@@ -391,6 +393,13 @@ void Engine::count_chunks(const std::vector<Location> &chunks, int64_t sign, boo
 {
     for (const Location &chunk : chunks)
     {
+        // A number the log still names is never given to a new segment, even when compaction removed its file: a repair of the replay
+        // would write the old bytes over the new ones
+        if (sign > 0)
+        {
+            next_segment_ = std::max(next_segment_, chunk.segment + 1);
+        }
+
         auto segment = segments_.find(chunk.segment);
 
         if (segment == segments_.end())
@@ -548,6 +557,12 @@ void Engine::apply(RecordType type, uint64_t sequence, std::string_view payload)
         auto bucket = buckets_.find(object.info.bucket);
 
         if (upload == uploads_.end() || bucket == buckets_.end())
+        {
+            break;
+        }
+
+        // A log broken before a part was written ends its replay there, a later log can name the part anyway: the object stays out, the store opens
+        if (!std::ranges::all_of(numbers, [&](uint32_t number) { return upload->second.parts.contains(number); }))
         {
             break;
         }
@@ -815,13 +830,15 @@ void Engine::request_log_sync(tsunagi::Loop &loop, uint64_t end, DoneCallback ca
 
     bool durable = false;
     bool start = false;
+    bool broken = false;
 
     {
         std::scoped_lock lock(mutex_);
 
         durable = log_sync_.durable >= end;
+        broken = !durable && broken_;
 
-        if (!durable)
+        if (!durable && !broken)
         {
             log_sync_.waiters.push_back({&loop, end, std::move(callback)});
             start = !log_sync_.running;
@@ -832,6 +849,13 @@ void Engine::request_log_sync(tsunagi::Loop &loop, uint64_t end, DoneCallback ca
     if (durable)
     {
         callback({});
+        return;
+    }
+
+    // After a failed fsync the next one says yes for pages the kernel dropped, nothing that wasn't kept before is kept now
+    if (broken)
+    {
+        callback(fail(Error::Io));
         return;
     }
 
@@ -884,13 +908,15 @@ void Engine::sync_data(tsunagi::Loop &loop, uint64_t generation, DoneCallback ca
 
     bool durable = false;
     bool start = false;
+    bool broken = false;
 
     {
         std::scoped_lock lock(mutex_);
 
         durable = data_sync_.durable >= generation;
+        broken = !durable && broken_;
 
-        if (!durable)
+        if (!durable && !broken)
         {
             data_sync_.waiters.push_back({&loop, generation, std::move(callback)});
             start = !data_sync_.running;
@@ -901,6 +927,12 @@ void Engine::sync_data(tsunagi::Loop &loop, uint64_t generation, DoneCallback ca
     if (durable)
     {
         callback({});
+        return;
+    }
+
+    if (broken)
+    {
+        callback(fail(Error::Io));
         return;
     }
 
@@ -950,6 +982,9 @@ void Engine::finish_sync(SyncState &state, tsunagi::Loop &loop, uint64_t reached
 
     {
         std::scoped_lock lock(mutex_);
+
+        // A round that started before another one failed still can't promise anything, its fsync may have said yes for dropped pages
+        failed = failed || broken_;
 
         if (failed)
         {
@@ -1896,12 +1931,21 @@ void Engine::maybe_snapshot(tsunagi::Loop &loop)
 void Engine::snapshot(tsunagi::Loop &loop, DoneCallback callback)
 {
     bool busy = false;
+    bool broken = false;
 
     {
         std::scoped_lock lock(mutex_);
 
-        busy = snapshotting_;
-        snapshotting_ = true;
+        broken = broken_;
+        busy = !broken && snapshotting_;
+        snapshotting_ = snapshotting_ || !broken;
+    }
+
+    // The memory holds changes the disk may have lost, a snapshot would keep them and drop the logs: the next start reads only what the disk has
+    if (broken)
+    {
+        callback(fail(Error::Io));
+        return;
     }
 
     // The running snapshot keeps its flag, this call only leaves
