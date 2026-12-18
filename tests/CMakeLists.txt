@@ -26,6 +26,7 @@ endif()
 if(FUSE3_FOUND)
     add_executable(powercut_fs powercut/powercut_fs.cpp)
     target_link_libraries(powercut_fs PRIVATE PkgConfig::FUSE3)
+    target_compile_features(powercut_fs PRIVATE cxx_std_23)
     target_compile_options(powercut_fs PRIVATE -Wall -Wextra)
 
     kura_add_test(power_test power_test.cpp)

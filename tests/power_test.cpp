@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <thread>
 #include <map>
 #include <optional>
@@ -170,7 +171,143 @@ namespace
             }
         }
     }
+
+    // Keeps many puts in the air at once, every answer is written down; after a failure a lane stops, the store is broken then
+    [[noreturn]] void flood(const std::string &path, int out, uint64_t first_version)
+    {
+        Loop loop({.entries = 256});
+        auto store = open_store(loop, options(path));
+        uint64_t version = first_version;
+
+        if (store->buckets().empty())
+        {
+            (void)wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "crash", done); });
+        }
+
+        std::function<void()> issue = [&]
+        {
+            uint64_t mine = version++;
+            std::string key = "c" + std::to_string(mine);
+
+            store->put_bytes(loop, "crash", key, pattern(size_of(mine), mine), {}, [&, mine, key](std::expected<kura::ObjectInfo, Error> info)
+            {
+                dprintf(out, "%c %s %llu\n", info ? 'P' : 'F', key.c_str(), static_cast<unsigned long long>(mine));
+
+                if (info)
+                {
+                    issue();
+                }
+            });
+        };
+
+        for (int lane = 0; lane < 16; lane++)
+        {
+            issue();
+        }
+
+        bool never = false;
+
+        kura::test::drive(loop, never);
+        std::_Exit(0);
+    }
 } // namespace
+
+KURA_TEST(a_failed_fsync_breaks_no_promise)
+{
+    TempFolder folder;
+    std::string state = folder.path() + "/disk";
+    std::string point = folder.path() + "/mount";
+    std::map<std::string, uint64_t> kept; // Every put that was answered as kept
+    uint64_t next_version = 1;
+    int failed_rounds = 0;
+    std::mt19937 random(11);
+
+    std::filesystem::create_directories(state);
+    std::filesystem::create_directories(point);
+
+    for (int round = 0; round < 12; round++)
+    {
+        // Some fsync of this round fails, the writes in the air around it are the ones that could be promised wrongly
+        ::setenv("POWERCUT_FAIL_SYNC", std::to_string(random() % 60 + 4).c_str(), 1);
+
+        pid_t daemon = mount(state, point, static_cast<unsigned>(round * 17 + 3));
+
+        ::unsetenv("POWERCUT_FAIL_SYNC");
+
+        int pipe_fds[2];
+
+        KURA_CHECK(::pipe(pipe_fds) == 0);
+
+        pid_t pid = ::fork();
+
+        if (pid == 0)
+        {
+            ::close(pipe_fds[0]);
+            flood(point + "/store", pipe_fds[1], next_version);
+        }
+
+        ::close(pipe_fds[1]);
+        ::usleep(static_cast<useconds_t>(random() % 700000 + 800000));
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, nullptr, 0);
+        cut_power(daemon, point);
+
+        std::string lines;
+        char buffer[4096];
+        ssize_t count = 0;
+
+        while ((count = ::read(pipe_fds[0], buffer, sizeof(buffer))) > 0)
+        {
+            lines.append(buffer, static_cast<std::size_t>(count));
+        }
+
+        ::close(pipe_fds[0]);
+
+        std::istringstream stream(lines.substr(0, lines.rfind('\n') + 1));
+        std::string kind;
+        std::string key;
+        uint64_t version = 0;
+        bool failed = false;
+
+        while (stream >> kind >> key >> version)
+        {
+            next_version = std::max(next_version, version + 1000);
+            failed = failed || kind == "F";
+
+            if (kind == "P")
+            {
+                kept[key] = version;
+            }
+        }
+
+        failed_rounds += failed ? 1 : 0;
+
+        if (!std::filesystem::exists(state + "/store"))
+        {
+            KURA_CHECK(kept.empty());
+            continue;
+        }
+
+        // The disk alone after the cut: every put that was answered as kept is there, whole
+        Loop loop({.entries = 256});
+        auto store = open_store(loop, options(state + "/store"));
+
+        for (const auto &[name, wanted] : kept)
+        {
+            auto bytes = read(loop, *store, "crash", name);
+
+            if (!bytes || *bytes != pattern(size_of(wanted), wanted))
+            {
+                std::fprintf(stderr, "round %d: %s was answered as kept and is %s\n", round, name.c_str(), bytes ? "other bytes" : kura::describe(bytes.error()));
+                KURA_CHECK(false);
+            }
+        }
+
+        std::fprintf(stderr, "round %d: %zu kept puts checked, a failed fsync in %d rounds so far\n", round, kept.size(), failed_rounds);
+    }
+
+    KURA_CHECK(failed_rounds > 0);
+}
 
 KURA_TEST(acknowledged_writes_survive_a_power_cut)
 {

@@ -2,6 +2,8 @@
 // Only what was fsynced is on the "disk", a dir entry only after its folder was fsynced
 // Unmounting is the power cut: a random part of the writes after the last fsync of a file survives, the rest is lost
 // Usage: powercut_fs <state folder> <seed> <mount point> [fuse options], the state folder is read at mount and written at the cut
+// With POWERCUT_FAIL_SYNC=n the n-th fsync of a file fails like Linux fails one: its writes stay readable but never reach the disk,
+// and the next fsync of the file says yes
 
 #define FUSE_USE_VERSION 31
 
@@ -46,6 +48,8 @@ namespace
     uint64_t next_handle = 1;
     std::string state;
     std::mt19937_64 dice;
+    long fail_at = 0; // The fsync that fails, 0 for none
+    long syncs = 0;
 
     std::string parent_of(const std::string &path)
     {
@@ -359,7 +363,26 @@ namespace
             return -ENOENT;
         }
 
-        node->durable = node->data;
+        // The kernel marks the pages clean after the error: what was waiting is lost at the cut, a reader still sees it
+        if (fail_at > 0 && ++syncs == fail_at)
+        {
+            node->pending.clear();
+            return -EIO;
+        }
+
+        // Only the writes that waited reach the disk: the pages of a failed fsync stay in memory but are never written again
+        for (const Write &waiting : node->pending)
+        {
+            if (waiting.truncate)
+            {
+                node->durable.resize(static_cast<std::size_t>(waiting.offset), '\0');
+            }
+            else
+            {
+                write_into(node->durable, waiting.offset, waiting.bytes);
+            }
+        }
+
         node->pending.clear();
 
         return 0;
@@ -469,6 +492,11 @@ int main(int argc, char **argv)
 
     state = std::filesystem::absolute(argv[1]).string();
     dice.seed(std::stoull(argv[2]));
+
+    if (const char *failing = std::getenv("POWERCUT_FAIL_SYNC"))
+    {
+        fail_at = std::atol(failing);
+    }
     std::filesystem::create_directories(state);
     load(state);
 
