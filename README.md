@@ -113,6 +113,12 @@ ctest --test-dir build --output-on-failure
 ./build/store_bench <an empty folder on the disk to measure> [threads]
 ```
 
+## Documentation
+
+- [Guide](guide/README.md), Turkish [guide/README.tr.md](guide/README.tr.md): every module, file and function in plain words, next to the `ARCHITECTURE.md` files
+- [CONTRIBUTING.md](CONTRIBUTING.md), Turkish [CONTRIBUTING.tr.md](CONTRIBUTING.tr.md): how to change the code and send it
+- [Threat model of Ansekai](https://github.com/ansekaihq/Ansekai/blob/main/THREAT_MODEL.md): what is trusted, what is attacked and what stops it
+
 ## License
 
 [Apache-2.0](LICENSE), see [NOTICE](NOTICE).
