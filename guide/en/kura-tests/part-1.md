@@ -326,6 +326,7 @@ Note: `kill -9` does not lose the page cache, so this proves process-crash safet
 - `small(path)`: chunk 64 KiB, segment 1 MiB.
 - `limit_files(bytes)`: `getrlimit`/`setrlimit` on `RLIMIT_FSIZE`: the biggest size a file of this process may grow to. This fakes "no more room": writes past it fail with an error instead of killing the process (the test ignores `SIGXFSZ`).
 - `log_size(folder)`: the largest file size in `<folder>/log` (so the limit can be set exactly at the current log size).
+- `image_of(folder)`, `write_image(files, folder)`: read every file of a store into memory and write them somewhere else, a crash image that needs no room on the disk while it is taken.
 
 #### `KURA_TEST(a_full_disk_holds_changes_until_it_has_room)`
 1. Make a bucket and two objects `kept` and `gone`.
@@ -351,7 +352,7 @@ The store goes while the record of a delete is being tried again. The caller get
 Three segments with more and more alive in them. Without room only the dead one goes, with room for two copies the next one, and `NoSpace` when nothing fits.
 
 #### `KURA_TEST(a_segment_stays_until_the_log_let_go_of_it)`
-The record of a delete waits for room while a compaction finds its segment empty. The file must stay until the record is written.
+The record of a delete waits for room while a compaction finds its segment empty. The file must stay until the record is written. When the compaction answers, the test reads every file of the store into memory (`image_of`), which is what a crash would leave then, and opens a second store from it (`write_image`): the delete has to be there. The delete and the compaction wait for the same fsync, so their answers come in any order and the test waits for both.
 
 ### `Kura/tests/power_test.cpp` — power cut and failed-fsync tests (needs FUSE)
 

@@ -326,6 +326,7 @@ Not: `kill -9` sayfa önbelleğini kaybettirmez; yani bu test süreç çökmesin
 - `small(path)`: chunk 64 KiB, segment 1 MiB.
 - `limit_files(bytes)`: `RLIMIT_FSIZE` üzerinde `getrlimit`/`setrlimit`: bu sürecin bir dosyasının büyüyebileceği en büyük boyut. Bu, "yer kalmadı"yı taklit eder: sınırı aşan yazmalar süreci öldürmek yerine hatayla başarısız olur (test `SIGXFSZ` sinyalini yok sayar).
 - `log_size(folder)`: `<folder>/log` içindeki en büyük dosya boyutu (böylece sınır tam olarak mevcut log boyutuna ayarlanabilir).
+- `image_of(folder)`, `write_image(files, folder)`: bir deponun bütün dosyalarını belleğe okur ve başka bir yere yazar; alınırken diskte yer istemeyen bir çökme görüntüsü.
 
 #### `KURA_TEST(a_full_disk_holds_changes_until_it_has_room)`
 1. Bir kova ve `kept` ile `gone` adlı iki nesne yap.
@@ -351,7 +352,7 @@ Bir silmenin kaydı yeniden denenirken depo gider. Çağıran hatasını alır, 
 İçinde giderek daha çok canlı şey olan üç segment. Yer yokken yalnızca ölü olan gider, iki kopyalık yerle bir sonraki, hiçbir şey sığmayınca `NoSpace`.
 
 #### `KURA_TEST(a_segment_stays_until_the_log_let_go_of_it)`
-Bir silmenin kaydı yer beklerken bir compaction segment'ini boş bulur. Dosya, kayıt yazılana kadar kalmalıdır.
+Bir silmenin kaydı yer beklerken bir compaction segment'ini boş bulur. Dosya, kayıt yazılana kadar kalmalıdır. Compaction yanıt verdiğinde test deponun bütün dosyalarını belleğe okur (`image_of`), o an bir çökme bunu bırakırdı, ve ondan ikinci bir depo açar (`write_image`): silme orada olmalıdır. Silme ve compaction aynı fsync'i bekler; yanıtları bu yüzden her sırada gelebilir ve test ikisini de bekler.
 
 ### `Kura/tests/power_test.cpp` — elektrik kesintisi ve başarısız fsync testleri (FUSE gerekir)
 

@@ -5,6 +5,10 @@
 
 #include <csignal>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <optional>
 #include <thread>
 
 using tsunagi::Loop;
@@ -50,6 +54,36 @@ namespace
         }
 
         return size;
+    }
+
+    // Read every file of a store, what a crash at this moment leaves behind
+    // It stays in memory, a copy on the disk would need the room that isn't there
+    std::map<std::string, std::string> image_of(const std::string &folder)
+    {
+        std::map<std::string, std::string> files;
+
+        for (const auto &entry : std::filesystem::recursive_directory_iterator(folder))
+        {
+            if (entry.is_regular_file())
+            {
+                std::ifstream file(entry.path(), std::ios::binary);
+
+                files[std::filesystem::relative(entry.path(), folder)] = std::string(std::istreambuf_iterator<char>(file), {});
+            }
+        }
+
+        return files;
+    }
+
+    void write_image(const std::map<std::string, std::string> &files, const std::string &folder)
+    {
+        for (const auto &[name, bytes] : files)
+        {
+            std::filesystem::path path = std::filesystem::path(folder) / name;
+
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream(path, std::ios::binary) << bytes;
+        }
     }
 } // namespace
 
@@ -307,23 +341,46 @@ KURA_TEST(a_segment_stays_until_the_log_let_go_of_it)
     std::signal(SIGXFSZ, SIG_IGN);
     limit_files(0);
 
-    // The delete waits for room in the log, a crash now brings the object back and its bytes have to be there
-    bool removed = false;
-    bool compacted = false;
+    std::optional<std::expected<void, Error>> removed;
+    std::optional<std::expected<CompactResult, Error>> compacted;
+    std::map<std::string, std::string> left;
+    bool done = false;
 
-    store->remove(loop, "saves", "a", [&](std::expected<void, Error> result) { removed = result.has_value(); });
-    store->compact(loop, 0.5, [&](std::expected<CompactResult, Error> result) { compacted = result.has_value() && result->segments == 1; });
+    // The delete waits for room in the log, a crash now brings the object back and its bytes have to be there
+    // Both calls wait for the same fsync after that, and their answers come in any order
+    store->remove(loop, "saves", "a", [&](std::expected<void, Error> result)
+    {
+        removed = result;
+        done = compacted.has_value();
+    });
+    store->compact(loop, 0.5, [&](std::expected<CompactResult, Error> result)
+    {
+        left = image_of(folder.path());
+        compacted = result;
+        done = removed.has_value();
+    });
 
     tsunagi::Timer later(loop);
-    bool looked = false;
 
     later.after(std::chrono::milliseconds(400), [&]
     {
-        KURA_CHECK(!removed && !compacted && std::filesystem::exists(segment));
+        bool waits = !removed && !compacted && std::filesystem::exists(segment);
+
+        // The limit is for the output of a failed check too
         limit_files(RLIM_INFINITY);
-        looked = true;
+        KURA_CHECK(waits);
     });
 
-    kura::test::drive(loop, compacted);
-    KURA_CHECK(looked && removed && !std::filesystem::exists(segment));
+    kura::test::drive(loop, done);
+    KURA_CHECK(removed->has_value() && compacted->has_value() && (*compacted)->segments == 1 && !std::filesystem::exists(segment));
+
+    // A crash right after the segment went finds the delete in the log, the object doesn't come back without its bytes
+    TempFolder crashed;
+
+    write_image(left, crashed.path());
+    store = open_store(loop, small(crashed.path()));
+
+    auto gone = store->head("saves", "a");
+
+    KURA_CHECK(!gone.has_value() && gone.error() == Error::NotFound);
 }
