@@ -10,6 +10,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <thread>
 
 using tsunagi::Loop;
 using kura::Callback;
@@ -190,4 +191,50 @@ KURA_TEST(acknowledged_writes_survive_kill_9)
     }
 
     KURA_CHECK(answers > 100);
+}
+
+KURA_TEST(calls_in_the_air_survive_kill_9_during_snapshots)
+{
+    TempFolder folder;
+    kura::test::LaneBook book;
+    std::mt19937 random(43);
+
+    for (int round = 0; round < 30; round++)
+    {
+        int pipe_fds[2];
+
+        KURA_CHECK(::pipe(pipe_fds) == 0);
+
+        // Some of them sync, the others are so quick that every kill comes in the middle of a snapshot
+        Options quick = options(folder.path());
+
+        quick.sync = round % 2 == 0;
+
+        pid_t pid = ::fork();
+
+        if (pid == 0)
+        {
+            ::close(pipe_fds[0]);
+            kura::test::run_lanes(quick, pipe_fds[1], book.next_version(), static_cast<unsigned>(round));
+        }
+
+        ::close(pipe_fds[1]);
+
+        // The pipe is small, somebody has to read while the lanes run
+        std::thread reader([&] { book.read(pipe_fds[0]); });
+
+        ::usleep(static_cast<useconds_t>(random() % 400000 + 30000));
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, nullptr, 0);
+        reader.join();
+        ::close(pipe_fds[0]);
+
+        Loop loop({.entries = 256});
+        auto store = open_store(loop, options(folder.path()));
+
+        book.check(loop, *store);
+        std::fprintf(stderr, "round %d: %llu answers so far\n", round, static_cast<unsigned long long>(book.answers()));
+    }
+
+    KURA_CHECK(book.answers() > 1000);
 }

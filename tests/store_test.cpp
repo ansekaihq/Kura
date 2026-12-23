@@ -2,11 +2,13 @@
 #include "support.hpp"
 
 #include <fcntl.h>
+#include <malloc.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <thread>
 #include <vector>
 
@@ -40,6 +42,18 @@ namespace
     void make_bucket(Loop &loop, Store &store, const std::string &name)
     {
         KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store.create_bucket(loop, name, done); }).has_value());
+    }
+
+    // Change a byte of a file below every check of the file system
+    void flip(const std::string &path, off_t offset)
+    {
+        int fd = ::open(path.c_str(), O_RDWR);
+        char byte = 0;
+
+        KURA_CHECK(::pread(fd, &byte, 1, offset) == 1);
+        byte ^= 0x20;
+        KURA_CHECK(::pwrite(fd, &byte, 1, offset) == 1);
+        ::close(fd);
     }
 
     Error error_of(std::expected<void, Error> result)
@@ -811,4 +825,420 @@ KURA_TEST(strange_names_in_the_folders_are_left_alone)
     put(loop, *store, "saves", "b", pattern(200000, 4));
     KURA_CHECK(*read(loop, *store, "saves", "b") == pattern(200000, 4));
     KURA_CHECK(std::filesystem::exists(folder.path() + "/data/zzzzzzzz.seg"));
+}
+
+KURA_TEST(a_small_range_reads_only_its_blocks)
+{
+    constexpr std::size_t kChunk = 256 * 1024;
+    constexpr off_t kHeader = 12;
+
+    TempFolder folder;
+    Loop loop(kLoop);
+    Options options{.path = folder.path(), .chunk_size = kChunk, .segment_size = 4 * 1024 * 1024};
+    std::string bytes = pattern(3 * kChunk + 100000, 8);
+    std::string segment = folder.path() + "/data/00000001.seg";
+    auto store = open_store(loop, options);
+
+    make_bucket(loop, *store, "replays");
+    put(loop, *store, "replays", "a", bytes);
+
+    // Every way a range can lie over the blocks and the chunks
+    for (uint64_t offset : std::vector<uint64_t>{0, 1, 16383, 16384, 100000, kChunk - 1, kChunk, 2 * kChunk - 20000, 3 * kChunk + 5, bytes.size() - 1})
+    {
+        for (uint64_t length : std::vector<uint64_t>{1, 2, 16384, 16385, 40000, 200000, 300000})
+        {
+            if (offset + length <= bytes.size())
+            {
+                KURA_CHECK(*read(loop, *store, "replays", "a", Range{offset, length}, 5000) == bytes.substr(offset, length));
+            }
+        }
+    }
+
+    KURA_CHECK(*read(loop, *store, "replays", "a", std::nullopt, 7000) == bytes);
+
+    // A byte in the third block of the first chunk changes on the disk
+    flip(segment, kHeader + 40000);
+
+    KURA_CHECK(*read(loop, *store, "replays", "a", Range{0, 32768}) == bytes.substr(0, 32768));
+    KURA_CHECK(*read(loop, *store, "replays", "a", Range{49152, 1000}) == bytes.substr(49152, 1000));
+    KURA_CHECK(read(loop, *store, "replays", "a", Range{33000, 1}).error() == Error::Corrupt);
+    KURA_CHECK(read(loop, *store, "replays", "a").error() == Error::Corrupt);
+    flip(segment, kHeader + 40000);
+
+    // The checksums of the blocks can break too, the chunk still has the one of all its bytes
+    flip(segment, kHeader + static_cast<off_t>(kChunk) + 9);
+    KURA_CHECK(*read(loop, *store, "replays", "a", Range{33000, 1}) == bytes.substr(33000, 1));
+    flip(segment, kHeader + 200000);
+    KURA_CHECK(read(loop, *store, "replays", "a", Range{33000, 1}).error() == Error::Corrupt);
+}
+
+KURA_TEST(chunks_without_block_checksums_are_read_and_get_them_by_compaction)
+{
+    constexpr std::size_t kChunk = 256 * 1024;
+    constexpr std::size_t kBlocks = 8 + 16 * 4;
+
+    TempFolder folder;
+    Loop loop(kLoop);
+    Options options{.path = folder.path(), .chunk_size = kChunk, .segment_size = 4 * 1024 * 1024};
+    std::string bytes = pattern(kChunk, 9);
+
+    {
+        auto store = open_store(loop, options);
+
+        make_bucket(loop, *store, "replays");
+        put(loop, *store, "replays", "a", bytes);
+        put(loop, *store, "replays", "b", pattern(kChunk, 10));
+    }
+
+    // An older version left nothing behind the bytes of a chunk
+    {
+        std::fstream segment(folder.path() + "/data/00000001.seg", std::ios::in | std::ios::out | std::ios::binary);
+
+        segment.seekp(12 + kChunk);
+        segment << std::string(kBlocks, '\0');
+    }
+
+    auto store = open_store(loop, options);
+
+    KURA_CHECK(*read(loop, *store, "replays", "a", Range{70000, 10}) == bytes.substr(70000, 10));
+    KURA_CHECK(*read(loop, *store, "replays", "a") == bytes);
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->remove(loop, "replays", "b", done); }).has_value());
+    KURA_CHECK(wait<CompactResult>(loop, [&](Callback<CompactResult> done) { store->compact(loop, 0.9, done); })->segments == 1);
+
+    // Its copy has them, a byte that breaks in another block doesn't matter anymore
+    flip(folder.path() + "/data/00000002.seg", 12 + 200000);
+    KURA_CHECK(*read(loop, *store, "replays", "a", Range{70000, 10}) == bytes.substr(70000, 10));
+}
+
+KURA_TEST(a_writer_takes_the_memory_it_needs)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    auto store = open_store(loop, {.path = folder.path()});
+    std::vector<kura::ObjectWriter> writers;
+    std::string bytes = pattern(3 * 1024 * 1024 + 7, 11);
+
+    make_bucket(loop, *store, "saves");
+
+    std::size_t before = ::mallinfo2().uordblks + ::mallinfo2().hblkhd;
+
+    // Each of them got one byte and waits for the rest, a chunk has room for 1 MB
+    for (int index = 0; index < 200; index++)
+    {
+        writers.push_back(std::move(*store->put(loop, "saves", "slow" + std::to_string(index))));
+        KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { writers.back().write("x", done); }).has_value());
+    }
+
+    std::size_t after = ::mallinfo2().uordblks + ::mallinfo2().hblkhd;
+
+    KURA_CHECK(after < before + 4 * 1024 * 1024);
+
+    // A chunk that grows byte by byte and in odd steps holds the same as one that came at once
+    for (std::size_t offset = 1, step = 1; offset < bytes.size(); offset += step, step = step * 2 + 1)
+    {
+        step = std::min(step, bytes.size() - offset);
+        bytes[0] = 'x';
+        KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { writers[0].write(std::string_view(bytes).substr(offset, step), done); }).has_value());
+    }
+
+    KURA_CHECK(wait<ObjectInfo>(loop, [&](Callback<ObjectInfo> done) { writers[0].finish(done); }).has_value());
+    KURA_CHECK(*read(loop, *store, "saves", "slow0", std::nullopt, 100000) == bytes);
+}
+
+KURA_TEST(a_part_that_is_replaced_while_it_is_joined_refuses_the_object)
+{
+    constexpr int kRounds = 40;
+    constexpr uint32_t kParts = 400;
+
+    TempFolder folder;
+    Options options = small(folder.path());
+    std::shared_ptr<Store> store;
+    int joined = 0;
+    int refused = 0;
+
+    options.sync = false;
+
+    {
+        Loop loop(kLoop);
+
+        store = open_store(loop, options);
+        make_bucket(loop, *store, "assets");
+
+        for (int round = 0; round < kRounds; round++)
+        {
+            std::string key = "k" + std::to_string(round);
+            auto upload = *wait<std::string>(loop, [&](Callback<std::string> done) { store->begin_upload(loop, "assets", key, {}, done); });
+            std::vector<uint32_t> numbers;
+            std::atomic<bool> started = false;
+
+            for (uint32_t number = 1; number <= kParts; number++)
+            {
+                KURA_CHECK(kura::test::put_part(loop, *store, upload, number, pattern(200, number)).has_value());
+                numbers.push_back(number);
+            }
+
+            // Another request sends the parts again, shorter and longer ones, until the upload is gone
+            std::thread other([&]
+            {
+                Loop inner(kLoop);
+
+                for (uint64_t count = 0;; count++)
+                {
+                    auto sent = kura::test::put_part(inner, *store, upload, static_cast<uint32_t>(count % kParts + 1), pattern(count % 400, count));
+
+                    started = true;
+
+                    if (!sent)
+                    {
+                        KURA_CHECK(sent.error() == Error::UploadNotFound);
+                        return;
+                    }
+                }
+            });
+
+            while (!started)
+            {
+                std::this_thread::yield();
+            }
+
+            // One that is refused is tried again, like a caller would
+            while (true)
+            {
+                auto info = wait<ObjectInfo>(loop, [&](Callback<ObjectInfo> done) { store->complete_upload(loop, upload, numbers, done); });
+
+                if (info)
+                {
+                    joined++;
+
+                    auto bytes = read(loop, *store, "assets", key);
+
+                    KURA_CHECK(bytes.has_value() && bytes->size() == info->size);
+                    break;
+                }
+
+                KURA_CHECK(info.error() == Error::InvalidPart);
+                refused++;
+            }
+
+            other.join();
+        }
+
+        store.reset();
+    }
+
+    Loop loop(kLoop);
+
+    store = open_store(loop, options);
+    std::fprintf(stderr, "%d joined, %d refused\n", joined, refused);
+    KURA_CHECK(joined == kRounds && store->stats().objects == kRounds && store->stats().uploads == 0);
+
+    for (int round = 0; round < kRounds; round++)
+    {
+        KURA_CHECK(read(loop, *store, "assets", "k" + std::to_string(round)).has_value());
+    }
+}
+
+KURA_TEST(uploads_have_limits)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    Options options = small(folder.path());
+
+    options.sync = false;
+    options.max_uploads = 3;
+    options.max_object_size = 1000;
+    options.upload_lifetime = std::chrono::seconds(1);
+
+    auto store = open_store(loop, options);
+    auto begin = [&](const std::string &key) { return wait<std::string>(loop, [&](Callback<std::string> done) { store->begin_upload(loop, "assets", key, {}, done); }); };
+
+    make_bucket(loop, *store, "assets");
+
+    std::string upload = *begin("a");
+
+    KURA_CHECK(store->put_part(loop, upload, 10001).error() == Error::InvalidPart);
+    KURA_CHECK(kura::test::put_part(loop, *store, upload, 10000, pattern(600, 1)).has_value());
+
+    // The parts together are the object, a part that comes again only counts once
+    KURA_CHECK(kura::test::put_part(loop, *store, upload, 2, pattern(401, 1)).error() == Error::TooLarge);
+    KURA_CHECK(kura::test::put_part(loop, *store, upload, 10000, pattern(700, 1)).has_value());
+    KURA_CHECK(kura::test::put_part(loop, *store, upload, 2, pattern(300, 1)).has_value());
+
+    auto info = store->find_upload(upload);
+
+    KURA_CHECK(info->bucket == "assets" && info->key == "a" && info->parts == 2 && info->bytes == 1000 && info->id == upload);
+    KURA_CHECK(store->find_upload("nothing").error() == Error::UploadNotFound);
+
+    std::string second = *begin("b");
+
+    KURA_CHECK(begin("c").has_value());
+    KURA_CHECK(begin("d").error() == Error::TooMany);
+    KURA_CHECK(store->uploads("assets").size() == 3 && store->uploads("other").empty());
+
+    // Nobody went on with them for longer than an upload lives, one that got a part stays
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    KURA_CHECK(kura::test::put_part(loop, *store, upload, 2, pattern(200, 1)).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    KURA_CHECK(begin("d").has_value());
+    KURA_CHECK(store->uploads("assets").size() == 2 && store->find_upload(upload).has_value() && !store->find_upload(second).has_value());
+
+    // Compaction forgets them too, their parts are garbage after that
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    KURA_CHECK(wait<CompactResult>(loop, [&](Callback<CompactResult> done) { store->compact(loop, 0.5, done); }).has_value());
+    KURA_CHECK(store->stats().uploads == 0);
+}
+
+KURA_TEST(buckets_have_limits_and_take_their_uploads_along)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    Options options = small(folder.path());
+
+    options.max_buckets = 2;
+
+    auto store = open_store(loop, options);
+
+    make_bucket(loop, *store, "first");
+    make_bucket(loop, *store, "second");
+    KURA_CHECK(error_of(wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "third", done); })) == Error::TooMany);
+
+    std::string upload = *wait<std::string>(loop, [&](Callback<std::string> done) { store->begin_upload(loop, "first", "a", {}, done); });
+    std::string other = *wait<std::string>(loop, [&](Callback<std::string> done) { store->begin_upload(loop, "second", "a", {}, done); });
+
+    KURA_CHECK(kura::test::put_part(loop, *store, upload, 1, "of the old bucket").has_value());
+
+    // A bucket with objects stays, and so do its uploads
+    put(loop, *store, "first", "k", "x");
+    KURA_CHECK(error_of(wait<void>(loop, [&](kura::DoneCallback done) { store->drop_bucket(loop, "first", done); })) == Error::BucketNotEmpty);
+    KURA_CHECK(store->find_upload(upload).has_value());
+
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->remove(loop, "first", "k", done); }).has_value());
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->drop_bucket(loop, "first", done); }).has_value());
+
+    // Somebody else gets the name, nothing of the old bucket comes into the new one
+    make_bucket(loop, *store, "first");
+    KURA_CHECK(wait<ObjectInfo>(loop, [&](Callback<ObjectInfo> done) { store->complete_upload(loop, upload, {1}, done); }).error() == Error::UploadNotFound);
+    KURA_CHECK(store->find_upload(other).has_value() && store->list("first")->objects.empty());
+}
+
+KURA_TEST(pages_have_an_end)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    Options options = small(folder.path());
+
+    options.sync = false;
+
+    auto store = open_store(loop, options);
+
+    make_bucket(loop, *store, "saves");
+
+    // Nothing was asked for, so nothing comes and there is no key to go on from
+    KURA_CHECK(store->list("saves", "", "", 0)->objects.empty() && !store->list("saves", "", "", 0)->next);
+
+    for (int index = 0; index < 10050; index++)
+    {
+        put(loop, *store, "saves", std::to_string(index), "");
+    }
+
+    KURA_CHECK(store->list("saves", "", "", 0)->objects.empty() && !store->list("saves", "", "", 0)->next);
+    KURA_CHECK(store->changes(0, 0)->empty());
+
+    // One call never takes everything, whoever goes on from its end gets all of it
+    auto first = store->list("saves", "", "", SIZE_MAX);
+    auto second = store->list("saves", "", *first->next, SIZE_MAX);
+
+    KURA_CHECK(first->objects.size() == 10000 && second->objects.size() == 50 && !second->next);
+
+    auto changes = store->changes(0, SIZE_MAX);
+    auto rest = store->changes(changes->back().sequence, SIZE_MAX);
+
+    KURA_CHECK(changes->size() == 10000 && rest->size() == 51 && rest->front().sequence == 10001);
+    KURA_CHECK(store->changes(rest->back().sequence)->empty());
+}
+
+KURA_TEST(long_names_keep_fewer_changes)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    Options options = small(folder.path());
+
+    options.sync = false;
+
+    auto store = open_store(loop, options);
+
+    make_bucket(loop, *store, "saves");
+
+    // 40 MB of names, the store keeps 32 MB of them
+    for (int index = 0; index < 40000; index++)
+    {
+        put(loop, *store, "saves", std::string(1000, 'k') + std::to_string(index % 10), "");
+    }
+
+    KURA_CHECK(store->changes(0).error() == Error::TooOld);
+    KURA_CHECK(store->changes(10000).has_value() && store->changes(40000)->size() == 1);
+}
+
+KURA_TEST(a_chunk_from_a_store_with_bigger_segments_still_moves)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    std::string bytes = pattern(300000, 12);
+
+    {
+        auto store = open_store(loop, {.path = folder.path()});
+
+        make_bucket(loop, *store, "saves");
+        put(loop, *store, "saves", "a", bytes);
+        put(loop, *store, "saves", "b", bytes);
+        KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->remove(loop, "saves", "b", done); }).has_value());
+    }
+
+    auto store = open_store(loop, {.path = folder.path(), .chunk_size = 64 * 1024, .segment_size = 128 * 1024});
+
+    KURA_CHECK(wait<CompactResult>(loop, [&](Callback<CompactResult> done) { store->compact(loop, 0.9, done); })->segments == 1);
+    KURA_CHECK(*read(loop, *store, "saves", "a") == bytes);
+}
+
+KURA_TEST(the_store_follows_no_symlink)
+{
+    TempFolder folder;
+    TempFolder outside;
+    Loop loop(kLoop);
+    std::string victim = outside.path() + "/victim";
+
+    std::ofstream(victim) << "of somebody else";
+
+    {
+        auto store = open_store(loop, small(folder.path()));
+
+        make_bucket(loop, *store, "saves");
+        put(loop, *store, "saves", "a", "kept");
+
+        // A snapshot is written under a name that anybody with the folder can guess
+        std::filesystem::create_symlink(victim, folder.path() + "/snapshot.tmp");
+        KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->snapshot(loop, done); }).has_value());
+    }
+
+    std::filesystem::create_symlink(victim, folder.path() + "/data/00000077.seg");
+    std::filesystem::create_symlink(victim, folder.path() + "/log/0000000000000077.log");
+
+    {
+        auto store = open_store(loop, small(folder.path()));
+
+        KURA_CHECK(*read(loop, *store, "saves", "a") == "kept" && store->stats().segments == 1);
+    }
+
+    std::ifstream file(victim);
+    std::string bytes(std::istreambuf_iterator<char>(file), {});
+
+    KURA_CHECK(bytes == "of somebody else");
+
+    // Without its snapshot the store would look empty, so one that isn't a file stops the open
+    std::filesystem::rename(folder.path() + "/snapshot", outside.path() + "/snapshot");
+    std::filesystem::create_symlink(outside.path() + "/snapshot", folder.path() + "/snapshot");
+
+    auto opened = wait<std::shared_ptr<Store>>(loop, [&](Callback<std::shared_ptr<Store>> done) { Store::open(loop, small(folder.path()), done); });
+
+    KURA_CHECK(!opened.has_value() && opened.error() == Error::Corrupt);
 }

@@ -46,6 +46,10 @@ const char *kura::describe(Error error)
         return "finished";
     case Error::Busy:
         return "busy";
+    case Error::NoSpace:
+        return "no space";
+    case Error::TooMany:
+        return "too many";
     }
 
     return "unknown";
@@ -55,7 +59,10 @@ Store::Store(std::shared_ptr<detail::Engine> engine) : engine_(std::move(engine)
 {
 }
 
-Store::~Store() = default;
+Store::~Store()
+{
+    engine_->close();
+}
 
 /**
  * Open the store
@@ -146,6 +153,16 @@ std::expected<kura::ListPage, Error> Store::list(std::string_view bucket, std::s
 void Store::begin_upload(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, PutOptions options, Callback<std::string> callback)
 {
     engine_->begin_upload(loop, std::string(bucket), std::string(key), std::move(options), std::move(callback));
+}
+
+std::expected<kura::UploadInfo, Error> Store::find_upload(std::string_view upload) const
+{
+    return engine_->find_upload(upload);
+}
+
+std::vector<kura::UploadInfo> Store::uploads(std::string_view bucket) const
+{
+    return engine_->uploads(bucket);
 }
 
 std::expected<kura::ObjectWriter, Error> Store::put_part(tsunagi::Loop &loop, std::string_view upload, uint32_t number)

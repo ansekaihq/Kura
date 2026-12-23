@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <expected>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
 
@@ -81,9 +82,36 @@ namespace kura::test
     // Write an object and wait
     ObjectInfo put(tsunagi::Loop &loop, Store &store, const std::string &bucket, const std::string &key, const std::string &bytes, PutOptions options = {});
 
+    // Write a part of an upload and wait
+    std::expected<ObjectInfo, Error> put_part(tsunagi::Loop &loop, Store &store, const std::string &upload, uint32_t number, const std::string &bytes);
+
     // Read an object, or a part of it, in pieces of a size
     std::expected<std::string, Error> read(tsunagi::Loop &loop, Store &store, const std::string &bucket, const std::string &key, std::optional<Range> range = std::nullopt, std::size_t piece = 4096);
 
     // Bytes that are different for every seed
     std::string pattern(std::size_t size, uint64_t seed);
+
+    // Many calls in the air at once until the process is killed: every lane writes, deletes and uploads in parts under keys of its own,
+    // and snapshots and compactions run between them all the time. What it starts and what was answered goes to out
+    [[noreturn]] void run_lanes(const Options &options, int out, uint64_t first_version, unsigned seed);
+
+    // What the lanes were told, kept over all the kills
+    class LaneBook
+    {
+    public:
+        // Take in what a killed process wrote before it died
+        void read(int in);
+
+        // Every key holds what was answered last, or what a call that got no answer would leave
+        void check(tsunagi::Loop &loop, Store &store);
+
+        uint64_t next_version() const;
+        uint64_t answers() const;
+
+    private:
+        std::map<std::string, uint64_t> kept_;   // Key to version, zero means deleted
+        std::map<std::string, uint64_t> unsure_; // The call of a lane that started and got no answer
+        uint64_t next_version_ = 1;
+        uint64_t answers_ = 0;
+    };
 } // namespace kura::test

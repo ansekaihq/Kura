@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -41,7 +42,9 @@ namespace kura
         Corrupt, // The bytes on the disk don't match their checksum
         Io,
         Finished, // The writer was already used up
-        Busy      // The last call of this writer or reader didn't finish yet
+        Busy,     // The last call of this writer or reader didn't finish yet
+        NoSpace,  // The disk is nearly full, deletes still work
+        TooMany   // A limit of the options is reached
     };
 
     template <typename Value>
@@ -55,12 +58,16 @@ namespace kura
     struct Options
     {
         std::string path; // A folder that only this store uses
-        std::size_t chunk_size = 1024 * 1024; // Bytes in memory for every open writer
+        std::size_t chunk_size = 1024 * 1024; // The most bytes in memory for an open writer, up to 1 GB
         uint64_t segment_size = 1024ull * 1024 * 1024;
         uint64_t max_object_size = 64ull * 1024 * 1024 * 1024;
         uint64_t snapshot_after = 64ull * 1024 * 1024; // Log bytes before a snapshot replaces the log
-        std::size_t kept_changes = 100000; // Changes that a replica can ask for
+        std::size_t kept_changes = 100000; // Changes that a replica can ask for, long keys keep fewer
         bool sync = true; // Only tests turn this off, a crash would lose acknowledged writes
+        uint64_t keep_free = 64ull * 1024 * 1024; // New objects leave this much of the disk to the log and to compaction, on a small disk a twentieth of it
+        std::size_t max_buckets = 10000;
+        std::size_t max_uploads = 10000; // Uploads in parts that are open at the same time
+        std::chrono::seconds upload_lifetime = std::chrono::days(7); // An upload that got no part for so long is forgotten
     };
 
     struct PutOptions
@@ -99,6 +106,16 @@ namespace kura
         DropBucket,
         Put,
         Delete
+    };
+
+    // An upload in parts that is still open
+    struct UploadInfo
+    {
+        std::string id;
+        std::string bucket;
+        std::string key;
+        uint32_t parts = 0;
+        uint64_t bytes = 0; // What the parts hold
     };
 
     // One step of the history, a replica replays these in order and fetches the bytes of a put with get()
@@ -140,6 +157,7 @@ namespace kura
         ~ObjectWriter();
 
         // Add bytes, they must stay alive until the callback
+        // Bytes that fit in memory are taken at once, the callback then comes before the call returns
         void write(std::string_view bytes, DoneCallback callback);
 
         // Make the object visible, the callback comes when it is on the disk
@@ -183,13 +201,14 @@ namespace kura
 
     // An object store on one disk, the disk work runs on the Tsunagi loop that each call names
     // Every function can be called from any thread, with the loop of that thread, callbacks run on that loop
+    // A loop has to live until its callbacks came, the fsyncs and the snapshots run on threads of the store and answer it from there
     class Store
     {
     public:
         // Open the store in the folder of the options, a store that crashed comes back to its last finished write
         static void open(tsunagi::Loop &loop, Options options, Callback<std::shared_ptr<Store>> callback);
 
-        // Destructor
+        // Destructor, a snapshot that is still running stops and its callback doesn't come, a change that waits for room on the disk fails
         ~Store();
 
         Store(const Store &) = delete;
@@ -198,7 +217,7 @@ namespace kura
         // Create a bucket, names use 3 to 63 small letters, digits, dots and dashes
         void create_bucket(tsunagi::Loop &loop, std::string_view name, DoneCallback callback);
 
-        // Drop a bucket that has no objects
+        // Drop a bucket that has no objects, its open uploads are forgotten
         void drop_bucket(tsunagi::Loop &loop, std::string_view name, DoneCallback callback);
 
         // Get the names of the buckets
@@ -219,28 +238,37 @@ namespace kura
         // Delete an object
         void remove(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, DoneCallback callback);
 
-        // Get the objects that start with a prefix, in the order of their keys
+        // Get the objects that start with a prefix, in the order of their keys, a page has 10000 at most
         std::expected<ListPage, Error> list(std::string_view bucket, std::string_view prefix = {}, std::string_view after = {}, std::size_t limit = 1000) const;
 
-        // Start an upload in parts, every part can come from another request
+        // Start an upload in parts, every part can come from another request, together they hold no more than max_object_size
         void begin_upload(tsunagi::Loop &loop, std::string_view bucket, std::string_view key, PutOptions options, Callback<std::string> callback);
 
-        // Start writing a part, a number that comes again replaces the old part
+        // Get what is known about an open upload
+        // Its id alone gives the right to write to it, a caller that takes ids from others asks here whose upload it is
+        std::expected<UploadInfo, Error> find_upload(std::string_view upload) const;
+
+        // Get the open uploads of a bucket
+        std::vector<UploadInfo> uploads(std::string_view bucket) const;
+
+        // Start writing a part, numbers go from 1 to 10000 and one that comes again replaces the old part
         std::expected<ObjectWriter, Error> put_part(tsunagi::Loop &loop, std::string_view upload, uint32_t number);
 
         // Join the parts in this order into one object, no byte is copied
+        // A part that is replaced while they are joined refuses it with InvalidPart
         void complete_upload(tsunagi::Loop &loop, std::string_view upload, std::vector<uint32_t> parts, Callback<ObjectInfo> callback);
 
         // Forget an upload and its parts
         void abort_upload(tsunagi::Loop &loop, std::string_view upload, DoneCallback callback);
 
-        // Get the changes after a sequence, a replica follows these
+        // Get the changes after a sequence, a replica follows these until it gets none, one call gives 10000 at most
         std::expected<std::vector<Change>, Error> changes(uint64_t after, std::size_t limit = 1000) const;
 
         // Rewrite segments that are mostly garbage, everything else keeps running meanwhile
+        // One segment after the other, a segment whose copies don't fit on the disk is left alone and NoSpace comes when that leaves none
         void compact(tsunagi::Loop &loop, double live_below, Callback<CompactResult> callback);
 
-        // Replace the log with a snapshot, so the next start reads less
+        // Replace the log with a snapshot, so the next start reads less, reads and writes go on meanwhile
         void snapshot(tsunagi::Loop &loop, DoneCallback callback);
 
         // Get numbers for a panel

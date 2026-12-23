@@ -11,7 +11,7 @@ Kura hiçbir zaman bir loop'u bloklamaz. Her disk çağrısı bir callback alır
 Karşılaşacağın kelimeler:
 
 - **nesne (object)**: bir anahtar, bazı baytlar, bir içerik türü ve birkaç metadata çifti.
-- **chunk**: diskteki bayt birimi. 12 baytlık bir başlığı (magic, uzunluk, CRC) ve ardından verisi vardır. Bir chunk en fazla `Options::chunk_size` (varsayılan 1 MiB) kadardır.
+- **chunk**: diskteki bayt birimi. 12 baytlık bir başlığı (magic, uzunluk, CRC), ardından verisi ve 64 KiB'ın üstündeyse arkasında her 16 KiB blok için bir sağlama toplamı vardır. Bir chunk en fazla `Options::chunk_size` (varsayılan 1 MiB) kadardır.
 - **segment**: chunk'ların art arda yazıldığı büyük, yalnızca sona eklenen dosya (`data/00000001.seg`).
 - **log**: kayıt dosyası (`log/0000000000000001.log`). Her değişiklik (bucket oluştur, put, sil...) bir kayıttır. Çökmeden sonra loglar baştan oynatılıp bellek yeniden kurulur.
 - **snapshot**: belleğin tamamını tutan tek dosya (`snapshot`). Log büyüyünce snapshot eski logların yerini alır.
@@ -20,6 +20,7 @@ Karşılaşacağın kelimeler:
 - **multipart upload**: numaralı parçalar halinde gönderilip sonunda bayt kopyalamadan birleştirilen nesne.
 - **group commit**: birçok yazmanın tek bir fsync'i paylaşması.
 - **sync loop**: motorun fsync turlarını çalıştırmak için kullandığı, kendi `Loop`'u olan özel thread.
+- **keeper**: bir diğeri, snapshot'ları yazar ve yer bulamayan log kayıtlarını yeniden dener.
 
 ## Sistemde nerede durur
 
@@ -45,6 +46,8 @@ Ansekai backend                        Kura (bu modül)                       Ts
 | `src/checksum.hpp` | `crc32c`, `Sha256`, `to_hex` bildirimleri | [bölüm 1](part-1.md#srcchecksumhpp--sağlama-toplamı-bildirimleri) |
 | `src/checksum.cpp` | CRC-32C (tablo ya da SSE4.2) ve OpenSSL üzerinden SHA-256 | [bölüm 1](part-1.md#srcchecksumcpp--gerçeklemeler) |
 | `src/encoding.hpp` | `Encoder` ve `Decoder`: sayı ve metni little-endian bayt olarak yazar/okur | [bölüm 1](part-1.md#srcencodinghpp--sabit-düzende-baytlar) |
+| `src/chunk.hpp`, `src/chunk.cpp` | bir chunk'ın başlığı ve blok sağlama toplamları | [bölüm 1](part-1.md#srcchunkhpp-srcchunkcpp--bir-chunk-segmentte-nasıl-durur) |
+| `src/worker.hpp`, `src/worker.cpp` | `Worker`: kendi thread'inde bir loop | [bölüm 1](part-1.md#srcworkerhpp-srcworkercpp--worker-kendi-threadinde-bir-loop) |
 | `src/engine.hpp` | özel header: iç struct'lar, `RecordType`, `Engine` sınıfı ve alanları | [bölüm 1 (kısa)](part-1.md#srcenginehpp--motor-türleri-enginecpp-ile-birlikte-oku), [bölüm 2 (tam)](part-2.md#srcenginehpp--özel-başlık-tüm-iç-türler-ve-engine-sınıfı) |
 | `src/engine.cpp` | motor: bellekteki indeks, log, snapshot, fsync toplama, segment'ler, upload'lar, compaction | [bölüm 1](part-1.md#srcenginecpp--motor) |
 | `src/io.cpp` | `WriterCore`, `ReaderCore`, `ObjectWriter`, `ObjectReader` | [bölüm 2](part-2.md#srciocpp--akış-yazıcısı-ve-okuyucusu) |
@@ -60,10 +63,11 @@ Diğer sayfalar: [bölüm 1](part-1.md) (derleme, genel header, sağlama toplaml
 3. **Bellek, disk yazması bitmeden önce değişir.** Log yazması kalıcı olarak başarısız olursa motor `broken_` olur ve depo yeniden açılana kadar sonraki her yazma `Error::Io` verir.
 4. **Group commit.** Yazmalar, motorun kendi sync thread'inde çalışan ortak fsync turlarını bekler.
 5. **Küçük nesneler inline.** `kInlineLimit` (64 KiB) kadar tek chunk'lık bir nesne log kaydının içinde de taşınır; bu yüzden logun tek fsync'i yeter.
-6. **Snapshot ve eski loglar.** Snapshot önce `snapshot.tmp`'ye yazılır, `snapshot` adına rename edilir, sonra kapsadığı loglar silinir.
-7. **Compaction, bayt kopyalarını kilit altında yapmaz.** Chunk'ları kopyalar, sync eder, tek bir `Relocate` kaydı yazar, sonra boş segment'leri siler.
-8. **Mutex altında callback yok.** Her fonksiyon ihtiyacını kopyalar, kilidi bırakır, sonra callback'i çağırır.
-9. **Disk formatları sabittir.** `RecordType` numaraları, chunk magic'i ve snapshot düzeni değişmemeli; yenisi için yeni numara ekle.
+6. **Snapshot ve eski loglar.** Snapshot, depo çalışırken `snapshot.tmp`'ye yazılır, `snapshot` adına rename edilir, sonra kapsadığı loglar silinir. Bu arada gelen değişikliklerin bir kısmını içerebilir, arkasındaki log hepsini getirir.
+7. **Compaction kilidi tutmaz.** Chunk'ları her seferinde birkaç nesneye bakarak arar, kopyalar, sync eder, parti başına bir `Relocate` kaydı yazar ve log diske ulaştıktan sonra segment'leri birer birer siler.
+8. **Diskteki yer.** Yeni nesneler disk dolmadan önce `NoSpace` ile durur. Silmeler, log ve compaction kalanını kullanır, böylece yer geri gelebilir.
+9. **Mutex altında callback yok.** Her fonksiyon ihtiyacını kopyalar, kilidi bırakır, sonra callback'i çağırır.
+10. **Disk formatları sabittir.** `RecordType` numaraları, chunk magic'i ve snapshot düzeni değişmemeli; yenisi için yeni numara ekle.
 
 ## Yeni gelen için okuma sırası
 
@@ -79,6 +83,4 @@ Diğer sayfalar: [bölüm 1](part-1.md) (derleme, genel header, sağlama toplaml
 
 ## Dikkat isteyen noktalar
 
-- `Engine::list`, `limit` 0 iken ve herhangi bir nesne eşleşirse güvenli değildir (boş vector'de `back()` çağırır). Asla 0 verme.
-- İki bölüm chunk magic yazısında ayrışıyor. Değer `0x3148484b`; little-endian bayt olarak `4b 48 48 31`, yani "KHH1" okunur. `engine.cpp` ve `io.cpp` içindeki yorumlar "KKH1" der (yanlış olan yorumdur, değer değil).
 - Taşınmış (moved-from) bir `ObjectWriter` ya da `ObjectReader`'ın core'u null'dır ve korunmaz.

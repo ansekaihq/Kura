@@ -16,7 +16,7 @@ Linux, C++23 derleyici, CMake ve liburing. Tsunagi, çalışma alanındaki düze
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
-`-DKURA_SANITIZE=ON` builds with the address and undefined behavior sanitizers.
+`-DKURA_SANITIZE=ON` address ve undefined behavior sanitizer'larıyla, `-DCMAKE_CXX_FLAGS=-fsanitize=thread` thread sanitizer ile derler. Thread'lere ya da kilide dokunan bir değişiklik ikincisiyle de çalıştırılmalıdır.
 
 ## Test
 
@@ -50,7 +50,7 @@ Herkese açık başlıklar `include/` içinde, kod `src/` içinde, her değişik
 
 ## Changelog
 
-Bu depoda henüz `CHANGELOG.md` yok. Bir dosya açıldığında her değişiklik `## Unreleased` altına bir satır ekler (başlık yoksa en üste oluştur).
+Her değişiklik [CHANGELOG.md](CHANGELOG.md) içinde `## Unreleased` altına bir satır ekler (başlık yoksa en üste oluştur).
 
 **Kendi başına sürüm yükseltme veya etiket atma.** Sürümleri bakımcı yükseltir ve Unreleased satırlarını yeni bir sürüm bölümünde birleştirir. `package.json`, `CMakeLists.txt` ve benzeri dosyalardaki sürüm numaralarına dokunma.
 

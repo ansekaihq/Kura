@@ -6,7 +6,7 @@ Kura is the object store of Ansekai (Ansekai is the game backend platform). It k
 
 This part is everything that checks Kura and measures it:
 
-- `Kura/tests/`: six test programs (`checksum_test`, `store_test`, `crash_test`, `disk_full_test`, `power_test`) plus a tiny shared test toolkit (`support.hpp` / `support.cpp`), the CMake file that builds them, and a fake file system (`powercut/powercut_fs.cpp`) that can simulate a power cut.
+- `Kura/tests/`: seven test programs (`checksum_test`, `store_test`, `walk_test`, `record_test`, `crash_test`, `disk_full_test`, `power_test`) plus a tiny shared test toolkit (`support.hpp` / `support.cpp`), the CMake file that builds them, and a fake file system (`powercut/powercut_fs.cpp`) that can simulate a power cut.
 - `Kura/benchmarks/store_bench.cpp`: a program that measures how fast one store is on a real disk. Nothing runs it by itself.
 
 There is no test framework (no GoogleTest). The project writes its own very small one: a macro `KURA_TEST(name)` registers a function, a macro `KURA_CHECK(cond)` aborts the process when a condition is false, and `main` in `support.cpp` runs all registered tests in order. One source file is one executable is one CTest test.
@@ -54,7 +54,7 @@ The pipe log has three line kinds: `I key version` (intent: the call is about to
 A short build file. It finds `Threads`, defines one helper function, and registers the tests.
 
 #### `kura_add_test(name source)` (CMake function)
-Makes one executable from `source` plus `support.cpp`, links it with `kura` and `Threads::Threads`, adds include directories for the tests folder and for `../src` (so tests can include private headers such as `checksum.hpp` and `engine.hpp`), turns on `-Wall -Wextra`, and registers it with `add_test`. Each test has a `TIMEOUT` of 300 seconds. Called for `checksum_test`, `store_test`, `crash_test`, `disk_full_test`, and (only with FUSE) `power_test`.
+Makes one executable from `source` plus `support.cpp`, links it with `kura` and `Threads::Threads`, adds include directories for the tests folder and for `../src` (so tests can include private headers such as `checksum.hpp` and `engine.hpp`), turns on `-Wall -Wextra`, and registers it with `add_test`. Each test has a `TIMEOUT` of 300 seconds. Called for `checksum_test`, `store_test`, `walk_test`, `record_test`, `crash_test`, `disk_full_test`, and (only with FUSE) `power_test`.
 
 #### FUSE block
 `find_package(PkgConfig)` then `pkg_check_modules(FUSE3 ...)`. If `fuse3` exists, it builds the `powercut_fs` executable (C++23, links `PkgConfig::FUSE3`), then builds `power_test`, passes it the compile definition `KURA_POWERCUT_FS` (the full path of the `powercut_fs` binary, via a generator expression), and makes `power_test` depend on `powercut_fs`. Without fuse3 the power test is silently not built. Why FUSE: it gives a file system that can forget unsynced data without needing root.
@@ -77,8 +77,11 @@ Declares a static function `name`, a static `Registration` object named `name_re
 - `wait<Value>(loop, call)` (template): runs `call`, giving it a callback that stores the answer in an `optional<expected<Value, Error>>` and sets a flag; then `drive`s the loop until the flag is set; returns the answer. `Value` can be `void` too (then the callback type is `DoneCallback`, as the tests write). It is how callback code becomes straight-line code in tests. If the callback is never called, `wait` never returns (that is what `KURA_WATCHDOG` is for).
 - `open_store(loop, options)`: opens a store, returns the `shared_ptr<Store>`, aborts the test if opening fails.
 - `put(loop, store, bucket, key, bytes, options)`: writes a whole object and waits; aborts on failure; returns `ObjectInfo`.
+- `put_part(loop, store, upload, number, bytes)`: writes a whole part and waits; returns its info or the first error.
 - `read(loop, store, bucket, key, range, piece)`: reads an object (or a `Range` of it) in pieces of `piece` bytes (default 4096) and returns the whole bytes, or the `Error` of the first failing step (`get` or a `read`).
 - `pattern(size, seed)`: deterministic pseudo-random bytes, different per seed.
+- `run_lanes(options, out, first_version, seed)`: the process that gets killed in the lane tests, see below.
+- `class LaneBook`: what the parent knows about the lanes over all the kills. `read(in)` takes in the lines of a pipe, `check(loop, store)` compares a store with them.
 
 ### `Kura/tests/support.cpp` — implementation and `main` of every test binary
 
@@ -112,6 +115,15 @@ Opens a reader with `store.get`. If that fails returns `unexpected(error)`. Then
 #### `pattern`
 xorshift64 generator: the state starts as `seed * 0x9e3779b97f4a7c15 + 1`, then for each byte it does `state ^= state << 13; ^= >> 7; ^= << 17` and takes the low byte. Same seed and size always give the same bytes, so a test can rebuild the expected bytes without storing them.
 
+#### `put_part`
+`store.put_part`, `write` and `finish` through `wait`.
+
+#### `run_lanes` and the class `Lane`
+12 lanes on one loop, each with 6 keys of its own. A lane makes one call after the other: a put (small or up to 150 KB), a delete, or an upload in two parts whose first part is sent twice. So 12 calls are in the air all the time. A snapshot starts as soon as the last one ended, and a compaction every 5 ms. Every lane writes `I key version` before a call and `P` (answered) or `N` (refused) after it.
+
+#### `LaneBook::read`, `LaneBook::check`
+`read` keeps the last answered version of every key and the calls without an answer. `check` wants each key to hold its version, or what the call without an answer would leave, and nothing else in the bucket.
+
 #### `main`
 If env `KURA_WATCHDOG` is set, calls `alarm(seconds)`: when the alarm fires the process dies with SIGALRM, so a hang stops there and a debugger shows where it waits. Then runs each test, printing its name to stderr, and finally prints `<n> tests passed`. Returns 0. (Failures never reach the return: they abort.)
 
@@ -126,6 +138,12 @@ Hashes `bytes` in pieces of `piece` bytes (default `SIZE_MAX` = all at once) wit
 - `crc32c("123456789") == 0xe3069283` (the standard check value), and `crc32c("") == 0`.
 - Chaining: `crc32c(second_part, crc32c(first_part))` equals `crc32c(whole)` for a 10007-byte pattern split at 500. So the second argument of `crc32c` is the running value.
 - Flipping one bit (byte 777) changes the checksum.
+
+#### `KURA_TEST(checksums_of_two_pieces_join)`
+`crc32c_join` gives the checksum of the whole for every split, `CrcJoiner` the same for 200 pieces of one size.
+
+#### `KURA_TEST(a_sealed_chunk_has_the_checksum_of_its_bytes)`
+`seal_chunk` for lengths around the limits: the checksum is that of the bytes, the size is `chunk_space`, `decode_blocks` gives the checksum of every block, and nothing for another chunk, zeros or half of them.
 
 #### `KURA_TEST(sha256_matches_the_standard)`
 Checks the known digests for `""`, `"abc"`, the 56-byte NIST string, and one million `'a'`. Then hashes a 100003-byte pattern with pieces 1, 63, 64, 65 and 4096 (around the 64-byte block border) and checks all equal the one-shot digest.
@@ -200,9 +218,77 @@ Opens with `.sync = true`. Sets `kura::detail::failing_syncs = 1` (a test hook: 
 #### `strange_names_in_the_folders_are_left_alone`
 Puts decoy files in `data/` and `log/`: `zzzzzzzz.seg`, `0000000g.seg`, `.DS_Store`, `zzzzzzzzzzzzzzzz.log`, and a folder named `00000009.seg`. The store must open, read old data, write a 200000-byte object, and leave the decoy untouched. So file names are parsed strictly (hex digits only), and anything else is ignored.
 
+#### `a_small_range_reads_only_its_blocks`
+Chunks of 256 KiB. Ranges of every kind over blocks and chunks give the right bytes. Then a byte in one block is flipped on the disk: ranges in other blocks still read, a range in this one and the whole object are `Corrupt`. With broken block checksums the range falls back to the whole chunk.
+
+#### `chunks_without_block_checksums_are_read_and_get_them_by_compaction`
+Zeroes what lies behind a chunk, like a store of an older version. Ranges still read, and after a compaction the copy has block checksums: a broken byte in another block doesn't matter anymore.
+
+#### `a_writer_takes_the_memory_it_needs`
+200 writers with one byte each stay below 4 MiB of heap together (`mallinfo2`). An object written in steps that grow from 1 byte reads back whole.
+
+#### `a_part_that_is_replaced_while_it_is_joined_refuses_the_object`
+40 uploads of 400 parts. Another thread sends parts again, in other sizes, while `complete_upload` runs. It succeeds with the parts it saw or gives `InvalidPart`, and every object reads whole, also after a restart.
+
+#### `uploads_have_limits`
+Part numbers, `max_object_size` for the parts together, `find_upload` and `uploads`, `max_uploads` (`TooMany`), and `upload_lifetime` in both places that forget old uploads.
+
+#### `buckets_have_limits_and_take_their_uploads_along`
+`max_buckets`. A bucket with objects keeps its uploads. A dropped one takes them along, and a new bucket of the same name gets nothing of the old one.
+
+#### `pages_have_an_end`
+A limit of 0 gives an empty page without `next`. 10050 objects come in two pages, and so do their changes.
+
+#### `long_names_keep_fewer_changes`
+40 MB of names in the changes: the oldest are dropped before `kept_changes` is reached.
+
+#### `a_chunk_from_a_store_with_bigger_segments_still_moves`
+A store opened with smaller segments than its chunks need still compacts.
+
+#### `the_store_follows_no_symlink`
+A `snapshot.tmp` that points to a file of somebody else is replaced and that file stays as it was. Symlinks with names of segments and logs are ignored, and a `snapshot` that is a symlink stops the open.
+
+### `Kura/tests/walk_test.cpp` — a store that changes in the middle of a snapshot or a compaction
+
+Uses the hook `before_step` of the engine: a function that runs before every step of a walk over the objects, while the lock is free. So the changes come at exactly the moments that matter, not by luck.
+
+#### `BetweenSteps`, `Model`
+`BetweenSteps` sets the hook for a scope. `Model` changes a store at random (puts, deletes, uploads, dropped buckets that come again, compactions) and remembers what it must hold; `check` compares everything, `leave_garbage` gives a compaction work.
+
+#### `a_snapshot_misses_no_change_that_comes_meanwhile`
+12 seeds. 60 changes before every step of a snapshot, and a copy of the folder each time, which is what a killed process leaves. The live store, the store after a restart and every copy must hold what the model says, and `changes` must give the same history after the restart.
+
+#### `compaction_moves_nothing_that_changed_meanwhile`
+The same during a compaction.
+
+#### `other_threads_read_and_write_between_two_steps`
+Every step waits for another thread that puts and reads. A walk that kept the lock would never end.
+
+#### `a_dropped_store_leaves_its_folder_alone`
+60 rounds: a store with a snapshot every few writes goes away in the middle of one, and the next one opens the folder at once.
+
+#### `writers_can_finish_after_their_store`
+A writer that is still open finishes after the last `shared_ptr<Store>` went.
+
+#### `short_runs_get_a_snapshot_too`
+40 starts that each write too little for a snapshot get one together.
+
+### `Kura/tests/record_test.cpp` — logs with records that no store wrote
+
+Writes records by hand (`record`, `put_payload`) with a checksum that fits.
+
+#### `an_object_that_does_not_fit_its_chunks_is_corrupt`
+A size that is not the sum of the chunks, a chunk behind the end of its segment or in no segment, a wrong checksum: the store opens with everything else, only this object gives `Corrupt`, and it can be deleted.
+
+#### `a_record_that_no_store_wrote_stops_the_open`
+Records that end too early, chunks that begin before their segment or overflow, an unknown kind: the open gives `Corrupt`.
+
+#### `changed_records_never_break_the_process`
+400 times one record of a real log gets other bytes. The store opens and can be read, compacted and snapshotted, or it says `Corrupt`. Run it with the sanitizers.
+
 ### `Kura/tests/crash_test.cpp` — acknowledged writes survive `kill -9`
 
-Only one test. It uses real processes: `fork`, a pipe, `SIGKILL`.
+Two tests. They use real processes: `fork`, a pipe, `SIGKILL`.
 
 #### anonymous `options(path)`
 Options: `chunk_size` 32 KiB, `segment_size` 512 KiB, `snapshot_after` 64 KiB. Small numbers so compaction and snapshots happen often. (`snapshot_after` is the size at which the store writes a snapshot by itself; exact rule is in the engine.) The same function exists in `power_test.cpp`.
@@ -230,6 +316,9 @@ Keeps `expected` (key to version, 0 means deleted or never written). 25 rounds:
 At the end `answers > 100` (so the test did real work).
 Note: `kill -9` does not lose the page cache, so this proves process-crash safety, not power-loss safety (that is `power_test`).
 
+#### `KURA_TEST(calls_in_the_air_survive_kill_9_during_snapshots)`
+30 rounds of `run_lanes`, killed after 30 to 430 ms. Every other round runs without fsync, so quick that the kill comes in the middle of a snapshot nearly every time. A thread reads the pipe meanwhile, the lanes would fill it. After each kill `LaneBook::check` on the opened store.
+
 ### `Kura/tests/disk_full_test.cpp` — a full disk holds changes until there is room
 
 #### constants and helpers
@@ -248,6 +337,21 @@ Note: `kill -9` does not lose the page cache, so this proves process-crash safet
 7. The store goes on: `gone` is `NotFound`, `kept` exists, a new put works.
 8. Close and reopen: `gone` still gone, `kept` and `after` exist. So the delete, and what came after it, are in the log.
 Side effect: it changes `RLIMIT_FSIZE` of the test process; on failure the limit may stay lowered, but the process aborts anyway.
+
+#### `KURA_TEST(a_disk_that_stays_full_breaks_nothing)`
+With `log_tries` at 2 a delete without room gives `NoSpace` after two seconds, and so do a new bucket and a snapshot. Then the limit goes, and the same store takes changes again without a restart. After a restart the delete is there.
+
+#### `KURA_TEST(a_store_that_is_dropped_on_a_full_disk_writes_nothing_later)`
+The store goes while the record of a delete is being tried again. The caller gets its failure, another store opens the folder at once and works in it, and a second later nothing of the first one has come into the log.
+
+#### `KURA_TEST(new_objects_leave_room_for_the_rest)`
+`room_of_disk` plays a nearly full disk with a reserve of 1 MiB: puts stop first, then objects without bytes and new buckets, deletes never.
+
+#### `KURA_TEST(compaction_works_with_the_room_there_is)`
+Three segments with more and more alive in them. Without room only the dead one goes, with room for two copies the next one, and `NoSpace` when nothing fits.
+
+#### `KURA_TEST(a_segment_stays_until_the_log_let_go_of_it)`
+The record of a delete waits for room while a compaction finds its segment empty. The file must stay until the record is written.
 
 ### `Kura/tests/power_test.cpp` — power cut and failed-fsync tests (needs FUSE)
 
@@ -276,6 +380,9 @@ Goal: no put that was answered as kept may be lost, even when an fsync fails (th
 
 #### `KURA_TEST(acknowledged_writes_survive_a_power_cut)`
 20 rounds. Mount (seed `round*31+5`), fork `child`, sleep 300 ms to 1800 ms, `SIGKILL`, `cut_power` (everything that lived only in the fake page cache is lost, except a random part). Parse lines exactly as in the crash test. If there is no `store` folder yet then `answers` must be 0. Reopen from the state folder, apply the same "expected or unsure" check. Difference from the crash test: a missing key may also be `BucketNotFound` (the bucket itself may be lost if it was never fsynced before any answer... (unclear: the test only allows this error; it does not say why)). The list is walked only if `list` succeeds. At the end `answers > 50`.
+
+#### `KURA_TEST(calls_in_the_air_survive_a_power_cut_during_snapshots)`
+20 rounds of `run_lanes` on the fake file system, then the power cut and `LaneBook::check`. This is the test that finds a snapshot that takes its place too early: before the segments of small objects are on the disk, for example.
 
 ### `Kura/tests/powercut/powercut_fs.cpp` — the fake file system that forgets (FUSE program)
 
@@ -417,6 +524,7 @@ Edge cases: a non-empty folder would mix old data in (the usage says "empty fold
 | `size_of(version)` | `version * 7919 % 150000` | object size in crash tests |
 | crash rounds | 25 (sleep 20-420 ms), `answers > 100` | crash_test |
 | power rounds | 20 (sleep 300-1800 ms), `answers > 50` | power_test cut test |
+| lane rounds | 30 kills (30-430 ms), 20 power cuts; 12 lanes with 6 keys each | crash_test, power_test |
 | failed fsync rounds | 12, fail at 4..63, sleep 800-1500 ms, 16 lanes | power_test fsync test |
 | key space in crash tests | `k0..k39`, bucket `crash` | |
 | `cut()` survival chance | pending write 1/2; 4096-byte block 3/4 | in `powercut_fs` |
@@ -436,7 +544,8 @@ Edge cases: a non-empty folder would mix old data in (the usage says "empty fold
 - `power_test` needs fuse3 dev files, `fusermount3`, `mountpoint` and permission to use `/dev/fuse`. Without pkg-config fuse3 the test is simply not built, so a CI machine can skip the most important durability test without any warning.
 - `powercut_fs` models a directory entry as durable only after `fsyncdir`. Kura code that creates or renames a file and forgets to fsync the folder fails here, not on tmpfs.
 - `a_segment_number_is_never_given_twice` and `small_objects_survive_a_lost_segment` encode design rules of the engine (the log repairs segments; segment numbers are never reused). Changing those rules breaks them on purpose.
-- `store_test.cpp` and `checksum_test.cpp` include private headers from `../src` (`engine.hpp`, `checksum.hpp`); moving or renaming them breaks the tests.
+- `store_test.cpp`, `walk_test.cpp`, `record_test.cpp`, `disk_full_test.cpp` and `checksum_test.cpp` include private headers from `../src` (`engine.hpp`, `encoding.hpp`, `checksum.hpp`, `chunk.hpp`); moving or renaming them breaks the tests.
+- The hooks of the engine (`failing_syncs`, `room_of_disk`, `log_tries`, `before_step`) are global: a test that sets one puts it back.
 - `disk_full_test` lowers `RLIMIT_FSIZE` for the whole process; keep it in its own binary.
 - The benchmark exits the process on any error and expects an empty folder.
 
@@ -445,5 +554,5 @@ Edge cases: a non-empty folder would mix old data in (the usage says "empty fold
 1. Add a new test to an existing binary: open `Kura/tests/store_test.cpp` (or the file that fits), write `KURA_TEST(my_new_rule) { TempFolder folder; Loop loop(kLoop); auto store = open_store(loop, small(folder.path())); ... }`. Use `wait<...>()` around every callback call and `KURA_CHECK` for checks. It is registered and run automatically; no CMake change needed.
 2. Add a new test binary: create `Kura/tests/my_test.cpp` including `support.hpp`, with `KURA_TEST`s, and add `kura_add_test(my_test my_test.cpp)` to `Kura/tests/CMakeLists.txt`. `main` comes from `support.cpp`, so do not write your own `main`.
 3. Add a new fault to the fake disk: in `Kura/tests/powercut/powercut_fs.cpp` add state (like `fail_at`), read an env variable in `main`, apply it in the matching FUSE function (as `sync` does for `POWERCUT_FAIL_SYNC`), then set the env in `power_test.cpp` before calling `mount` and unset it after, as `a_failed_fsync_breaks_no_promise` does. If the engine needs a new FUSE operation, add it to the `fuse_operations` table in `main`.
-4. Add a new random action to the crash tests: edit `child` in both `crash_test.cpp` and `power_test.cpp` (they are copies; keep them equal), write an `I` line before and a result line after, and teach the parent parsing loop about any new line kind.
+4. Add a new random action to the crash tests: add it to `Lane` in `support.cpp`, both lane tests get it; write an `I` line before and a result line after. For the tests with one call at a time edit `child` in both `crash_test.cpp` and `power_test.cpp` (they are copies; keep them equal). An action that a snapshot or a compaction can meet half way also belongs into `Model` in `walk_test.cpp`.
 5. Add a benchmark phase: in `Kura/benchmarks/store_bench.cpp` write the step as a lambda for `on_threads`, then print its result at the end of `main`. Reuse `put_many` and `read_many`.

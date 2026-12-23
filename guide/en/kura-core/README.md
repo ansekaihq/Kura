@@ -11,7 +11,7 @@ Kura never blocks a loop. Every disk call takes a callback. A write is answered 
 Words you will meet:
 
 - **object**: a key, some bytes, a content type and a few metadata pairs.
-- **chunk**: the unit of bytes on disk. It has a 12 byte header (magic, length, CRC) then the payload. A chunk is at most `Options::chunk_size` (default 1 MiB).
+- **chunk**: the unit of bytes on disk. It has a 12 byte header (magic, length, CRC), then the payload, and above 64 KiB a checksum for every 16 KiB block behind it. A chunk is at most `Options::chunk_size` (default 1 MiB).
 - **segment**: a big append-only file (`data/00000001.seg`) that chunks are written into.
 - **log**: a file of records (`log/0000000000000001.log`). Every change (create bucket, put, delete...) is one record. After a crash the logs are replayed to rebuild memory.
 - **snapshot**: one file (`snapshot`) that holds all of memory. When the log grows big, a snapshot replaces the old logs.
@@ -20,6 +20,7 @@ Words you will meet:
 - **multipart upload**: an object sent in numbered parts and joined at the end without copying bytes.
 - **group commit**: many writes share one fsync.
 - **sync loop**: a private thread with its own `Loop` that the engine uses to run fsync rounds.
+- **keeper**: another one, it writes the snapshots and tries log records again that found no room.
 
 ## Where it sits in the system
 
@@ -45,6 +46,8 @@ Ansekai backend                        Kura (this module)                    Tsu
 | `src/checksum.hpp` | declarations of `crc32c`, `Sha256`, `to_hex` | [part 1](part-1.md#srcchecksumhpp--checksum-declarations) |
 | `src/checksum.cpp` | CRC-32C (tables or SSE4.2) and SHA-256 over OpenSSL | [part 1](part-1.md#srcchecksumcpp--implementations) |
 | `src/encoding.hpp` | `Encoder` and `Decoder`: numbers and text as little-endian bytes | [part 1](part-1.md#srcencodinghpp--bytes-in-a-fixed-layout) |
+| `src/chunk.hpp`, `src/chunk.cpp` | header and block checksums of a chunk | [part 1](part-1.md#srcchunkhpp-srcchunkcpp--how-a-chunk-lies-in-a-segment) |
+| `src/worker.hpp`, `src/worker.cpp` | `Worker`: a loop on a thread of its own | [part 1](part-1.md#srcworkerhpp-srcworkercpp--worker-a-loop-on-a-thread-of-its-own) |
 | `src/engine.hpp` | private header: internal structs, `RecordType`, `Engine` class and its fields | [part 1 (short)](part-1.md#srcenginehpp--engine-types-read-together-with-enginecpp), [part 2 (full)](part-2.md#srcenginehpp--private-header-all-internal-types-and-the-engine-class) |
 | `src/engine.cpp` | the engine: index in memory, log, snapshot, fsync batching, segments, uploads, compaction | [part 1](part-1.md#srcenginecpp--the-engine) |
 | `src/io.cpp` | `WriterCore`, `ReaderCore`, `ObjectWriter`, `ObjectReader` | [part 2](part-2.md#srciocpp--the-streaming-writer-and-reader) |
@@ -60,10 +63,11 @@ Other pages: [part 1](part-1.md) (build, public header, checksums, encoding, eng
 3. **Memory is changed before the disk write ends.** If the log write fails for good, the engine is `broken_` and every later write gives `Error::Io` until the store is reopened.
 4. **Group commit.** Writes wait for shared fsync rounds that run on the engine's own sync thread.
 5. **Inline small objects.** A one-chunk object up to `kInlineLimit` (64 KiB) also travels inside its log record, so one fsync of the log is enough.
-6. **Snapshots and old logs.** A snapshot is written to `snapshot.tmp`, renamed to `snapshot`, and then the covered logs are deleted.
-7. **Compaction does not copy under the lock.** It copies chunks, syncs them, records one `Relocate` record, then removes empty segments.
-8. **No callback under the mutex.** Every function copies what it needs, unlocks, then calls back.
-9. **On-disk formats are fixed.** `RecordType` numbers, the chunk magic and the snapshot layout must not change; add new numbers instead.
+6. **Snapshots and old logs.** A snapshot is written to `snapshot.tmp` while the store goes on, renamed to `snapshot`, and then the covered logs are deleted. It may hold some of the changes that came meanwhile, the log behind it brings all of them.
+7. **Compaction does not hold the lock.** It looks for chunks a few objects at a time, copies, syncs, records a `Relocate` record per batch, and removes one segment after the other once the log is on the disk.
+8. **Room on the disk.** New objects stop with `NoSpace` before the disk is full. Deletes, the log and compaction use the rest, so room can come back.
+9. **No callback under the mutex.** Every function copies what it needs, unlocks, then calls back.
+10. **On-disk formats are fixed.** `RecordType` numbers, the chunk magic and the snapshot layout must not change; add new numbers instead.
 
 ## Reading order for a newcomer
 
@@ -79,6 +83,4 @@ Other pages: [part 1](part-1.md) (build, public header, checksums, encoding, eng
 
 ## Known points that need care
 
-- `Engine::list` with `limit` 0 is unsafe when any object matches (it calls `back()` on an empty vector). Never pass 0.
-- The two parts disagree on the chunk magic text. The value is `0x3148484b`; written as little-endian bytes that is `4b 48 48 31`, which reads "KHH1". The code comments in `engine.cpp` and `io.cpp` say "KKH1" (the comment, not the value, is the odd one out).
 - A moved-from `ObjectWriter` or `ObjectReader` has a null core and is not guarded.

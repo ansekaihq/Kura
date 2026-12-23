@@ -73,6 +73,12 @@ namespace kura::detail
 
         std::string text()
         {
+            return std::string(view());
+        }
+
+        // Get a text without a copy, it points into the buffer
+        std::string_view view()
+        {
             uint32_t size = u32();
 
             if (!ok_ || bytes_.size() - position_ < size)
@@ -81,7 +87,7 @@ namespace kura::detail
                 return {};
             }
 
-            std::string value(bytes_.substr(position_, size));
+            std::string_view value = bytes_.substr(position_, size);
 
             position_ += size;
 

@@ -1,9 +1,12 @@
 #include "engine.hpp"
 
+#include <sys/stat.h>
+
 #include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <filesystem>
+#include <optional>
 #include <set>
 #include <system_error>
 
@@ -17,6 +20,11 @@ using kura::detail::Engine;
 using kura::detail::LogFile;
 using kura::detail::Segment;
 using tsunagi::fs::File;
+
+/**
+ * Constants
+ */
+constexpr std::size_t kMaxChunk = 1024 * 1024 * 1024;
 
 namespace
 {
@@ -33,6 +41,44 @@ namespace
 
         return problem == std::errc() && end == name.data() + digits;
     }
+
+    // Get the files in a folder whose names the store gave, a symlink with such a name is not one of them
+    template <typename Number> bool list_files(const std::string &folder, std::size_t digits, std::string_view ending, std::vector<std::pair<Number, std::string>> &files)
+    {
+        std::error_code error;
+        std::filesystem::directory_iterator entry(folder, error);
+
+        while (!error && entry != std::filesystem::directory_iterator())
+        {
+            std::string name = entry->path().filename().string();
+            Number number = 0;
+            std::error_code gone; // A file that isn't there anymore has no status, it is skipped
+
+            if (file_number(name, digits, ending, number) && std::filesystem::is_regular_file(entry->symlink_status(gone)))
+            {
+                files.emplace_back(number, entry->path().string());
+            }
+
+            entry.increment(error);
+        }
+
+        std::ranges::sort(files);
+
+        return !error;
+    }
+
+    // Get the size of an open file, empty if it isn't a real file
+    std::optional<uint64_t> size_of(const File &file)
+    {
+        struct stat status = {};
+
+        if (::fstat(file.fd(), &status) != 0 || !S_ISREG(status.st_mode))
+        {
+            return std::nullopt;
+        }
+
+        return static_cast<uint64_t>(status.st_size);
+    }
 } // namespace
 
 namespace kura::detail
@@ -47,6 +93,7 @@ namespace kura::detail
         std::vector<std::pair<uint64_t, std::string>> logs;
         bool has_snapshot = false;
         std::set<uint32_t> repaired;
+        std::shared_ptr<std::string> log; // The one that is being read, the repairs point into it
 
         void fail(Error error)
         {
@@ -114,38 +161,22 @@ namespace kura::detail
             std::error_code error;
             const std::string &root = engine->options_.path;
 
-            for (const auto &entry : std::filesystem::directory_iterator(root + "/data", error))
-            {
-                std::string name = entry.path().filename().string();
-                uint32_t id = 0;
-
-                if (entry.is_regular_file() && file_number(name, 8, ".seg", id))
-                {
-                    segments.emplace_back(id, entry.path().string());
-                }
-            }
-
-            for (const auto &entry : std::filesystem::directory_iterator(root + "/log", error))
-            {
-                std::string name = entry.path().filename().string();
-                uint64_t number = 0;
-
-                if (entry.is_regular_file() && file_number(name, 16, ".log", number))
-                {
-                    logs.emplace_back(number, entry.path().string());
-                }
-            }
-
-            if (error)
+            if (!list_files(root + "/data", 8, ".seg", segments) || !list_files(root + "/log", 16, ".log", logs))
             {
                 fail(Error::Io);
                 return;
             }
 
-            has_snapshot = std::filesystem::exists(root + "/snapshot", error);
+            auto snapshot = std::filesystem::symlink_status(root + "/snapshot", error);
 
-            std::ranges::sort(segments);
-            std::ranges::sort(logs);
+            has_snapshot = std::filesystem::exists(snapshot);
+
+            // Starting without it would show a store that lost everything the snapshot covers
+            if (snapshot.type() == std::filesystem::file_type::none || (has_snapshot && !std::filesystem::is_regular_file(snapshot)))
+            {
+                fail(Error::Corrupt);
+                return;
+            }
 
             // A snapshot that was never renamed is only a half written file
             std::filesystem::remove(root + "/snapshot.tmp", error);
@@ -164,33 +195,26 @@ namespace kura::detail
 
             auto [id, path] = segments[index];
 
-            tsunagi::fs::status(*loop, path, [self = shared_from_this(), index, id, path](tsunagi::fs::StatusResult status)
+            File::open(*loop, path, {.read = true, .write = true, .no_follow = true}, [self = shared_from_this(), index, id, path](tsunagi::fs::OpenResult opened)
             {
-                if (!status)
+                auto size = opened ? size_of(*opened) : std::nullopt;
+
+                if (!size)
                 {
                     self->fail(Error::Io);
                     return;
                 }
 
-                File::open(*self->loop, path, {.read = true, .write = true}, [self, index, id, path, size = status->size](tsunagi::fs::OpenResult opened)
+                auto segment = std::make_shared<Segment>(Segment{id, path, std::move(*opened), *size});
+
                 {
-                    if (!opened)
-                    {
-                        self->fail(Error::Io);
-                        return;
-                    }
+                    std::scoped_lock lock(self->engine->mutex_);
 
-                    auto segment = std::make_shared<Segment>(Segment{id, path, std::move(*opened), size});
+                    self->engine->segments_.emplace(id, segment);
+                    self->engine->next_segment_ = std::max(self->engine->next_segment_, id + 1);
+                }
 
-                    {
-                        std::scoped_lock lock(self->engine->mutex_);
-
-                        self->engine->segments_.emplace(id, segment);
-                        self->engine->next_segment_ = std::max(self->engine->next_segment_, id + 1);
-                    }
-
-                    self->open_segments(index + 1);
-                });
+                self->open_segments(index + 1);
             });
         }
 
@@ -202,14 +226,14 @@ namespace kura::detail
                 return;
             }
 
-            read_whole(engine->options_.path + "/snapshot", [self = shared_from_this()](std::string bytes)
+            read_whole(engine->options_.path + "/snapshot", [self = shared_from_this()](std::shared_ptr<std::string> bytes, File)
             {
                 bool ok = false;
 
                 {
                     std::scoped_lock lock(self->engine->mutex_);
 
-                    ok = self->engine->decode_snapshot(bytes);
+                    ok = self->engine->decode_snapshot(*bytes);
                 }
 
                 // A snapshot is renamed into place only after it is on the disk, a broken one means a broken disk
@@ -227,62 +251,61 @@ namespace kura::detail
         {
             if (index == logs.size())
             {
-                repair(0);
+                sync_repaired();
                 return;
             }
 
             auto [number, path] = logs[index];
 
-            read_whole(path, [self = shared_from_this(), index, number, path](std::string bytes)
+            read_whole(path, [self = shared_from_this(), index, number, path](std::shared_ptr<std::string> bytes, File file)
             {
-                File::open(*self->loop, path, {.read = true, .write = true}, [self, index, number, path, bytes = std::move(bytes)](tsunagi::fs::OpenResult opened)
+                auto log = std::make_shared<LogFile>(LogFile{number, path, std::move(file), bytes->size()});
+                bool ok = false;
+
                 {
-                    if (!opened)
-                    {
-                        self->fail(Error::Io);
-                        return;
-                    }
+                    std::scoped_lock lock(self->engine->mutex_);
 
-                    auto log = std::make_shared<LogFile>(LogFile{number, path, std::move(*opened), bytes.size()});
+                    ok = self->engine->replay(*bytes, *log);
+                    self->engine->logs_.push_back(log);
+                    self->engine->next_log_ = std::max(self->engine->next_log_, number + 1);
+                }
 
-                    {
-                        std::scoped_lock lock(self->engine->mutex_);
+                if (!ok)
+                {
+                    self->fail(Error::Corrupt);
+                    return;
+                }
 
-                        self->engine->replay(bytes, *log);
-                        self->engine->logs_.push_back(log);
-                        self->engine->next_log_ = std::max(self->engine->next_log_, number + 1);
-                    }
-
-                    self->read_logs(index + 1);
-                });
+                self->log = std::move(bytes);
+                self->repair(0, index);
             });
         }
 
         // Small objects carry their chunk in the log, after a power cut the segment may have lost it
         // Writing the same bytes again costs little and never hurts, the segments are synced before new work starts
-        void repair(std::size_t index)
+        // It goes log by log, so only one of them is in memory at a time
+        void repair(std::size_t index, std::size_t log_index)
         {
             std::vector<Repair> &repairs = engine->repairs_;
 
+            // Compaction removed the segment of some, a later record points the object to its copy
+            while (index < repairs.size() && !engine->segments_.contains(repairs[index].segment))
+            {
+                index++;
+            }
+
             if (index == repairs.size())
             {
-                sync_repaired();
+                repairs.clear();
+                log.reset();
+                read_logs(log_index + 1);
                 return;
             }
 
-            auto segment = engine->segments_.find(repairs[index].segment);
+            auto target = engine->segments_.at(repairs[index].segment);
+            auto file = std::make_shared<File>(*loop, target->file.fd(), false);
 
-            // Compaction removed the segment, a later record points the object to its copy
-            if (segment == engine->segments_.end())
-            {
-                repair(index + 1);
-                return;
-            }
-
-            auto file = std::make_shared<File>(*loop, segment->second->file.fd(), false);
-            auto target = segment->second;
-
-            file->write(repairs[index].offset, repairs[index].bytes, [self = shared_from_this(), file, target, index](tsunagi::fs::IoResult written)
+            file->write(repairs[index].offset, repairs[index].bytes, [self = shared_from_this(), file, target, index, log_index](tsunagi::fs::IoResult written)
             {
                 if (!written)
                 {
@@ -294,15 +317,12 @@ namespace kura::detail
 
                 target->size = std::max(target->size, done.offset + done.bytes.size());
                 self->repaired.insert(target->id);
-                self->repair(index + 1);
+                self->repair(index + 1, log_index);
             });
         }
 
         void sync_repaired()
         {
-            engine->repairs_.clear();
-            engine->repairs_.shrink_to_fit();
-
             if (repaired.empty())
             {
                 start_log();
@@ -348,37 +368,30 @@ namespace kura::detail
             });
         }
 
-        void read_whole(const std::string &path, std::function<void(std::string)> next)
+        void read_whole(const std::string &path, std::function<void(std::shared_ptr<std::string>, File)> next)
         {
-            tsunagi::fs::status(*loop, path, [self = shared_from_this(), path, next](tsunagi::fs::StatusResult status)
+            File::open(*loop, path, {.no_follow = true}, [self = shared_from_this(), next](tsunagi::fs::OpenResult opened)
             {
-                if (!status)
+                auto size = opened ? size_of(*opened) : std::nullopt;
+
+                if (!size)
                 {
                     self->fail(Error::Io);
                     return;
                 }
 
-                File::open(*self->loop, path, {}, [self, next, size = status->size](tsunagi::fs::OpenResult opened)
+                auto file = std::make_shared<File>(std::move(*opened));
+                auto bytes = std::make_shared<std::string>(*size, '\0');
+
+                file->read(0, *bytes, [self, file, bytes, next](tsunagi::fs::IoResult read)
                 {
-                    if (!opened)
+                    if (!read || *read != bytes->size())
                     {
                         self->fail(Error::Io);
                         return;
                     }
 
-                    auto file = std::make_shared<File>(std::move(*opened));
-                    auto bytes = std::make_shared<std::string>(size, '\0');
-
-                    file->read(0, *bytes, [self, file, bytes, next](tsunagi::fs::IoResult read)
-                    {
-                        if (!read || *read != bytes->size())
-                        {
-                            self->fail(Error::Io);
-                            return;
-                        }
-
-                        next(std::move(*bytes));
-                    });
+                    next(bytes, std::move(*file));
                 });
             });
         }
@@ -390,7 +403,7 @@ namespace kura::detail
  */
 void Engine::open(tsunagi::Loop &loop, Options options, Callback<std::shared_ptr<Engine>> callback)
 {
-    if (options.path.empty() || options.chunk_size == 0 || options.segment_size < options.chunk_size + kChunkHeader)
+    if (options.path.empty() || options.chunk_size == 0 || options.chunk_size > kMaxChunk || options.segment_size < options.chunk_size + kChunkHeader)
     {
         callback(std::unexpected(Error::InvalidName));
         return;

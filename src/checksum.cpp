@@ -6,6 +6,7 @@
 #include <nmmintrin.h>
 #endif
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 #include <utility>
@@ -13,6 +14,7 @@
 /**
  * Usings
  */
+using kura::detail::CrcJoiner;
 using kura::detail::Sha256;
 
 /**
@@ -127,6 +129,53 @@ uint32_t kura::detail::crc32c(std::string_view bytes, uint32_t crc)
 #endif
 
     return crc32c_tables(bytes, crc);
+}
+
+/**
+ * CRC-32C of two pieces
+ */
+uint32_t kura::detail::crc32c_join(uint32_t first, uint32_t second, uint64_t second_size)
+{
+    static constexpr std::array<char, 64 * 1024> kZeros{};
+
+    // A CRC adds up: the first piece goes on over zeros instead of the second one, and the second brings the rest
+    // The function turns the bits around at its start and its end, the zeros don't want that
+    uint32_t moved = ~first;
+
+    for (uint64_t left = second_size; left > 0;)
+    {
+        auto size = static_cast<std::size_t>(std::min<uint64_t>(left, kZeros.size()));
+
+        moved = crc32c(std::string_view(kZeros.data(), size), moved);
+        left -= size;
+    }
+
+    return ~moved ^ second;
+}
+
+CrcJoiner::CrcJoiner(std::size_t size) : tables_{}
+{
+    for (std::size_t table = 0; table < tables_.size(); table++)
+    {
+        for (uint32_t bit = 0; bit < 8; bit++)
+        {
+            uint32_t moved = kura::detail::crc32c_join(1u << (table * 8 + bit), 0, size);
+
+            // Every byte is the sum of its bits
+            for (std::size_t value = 0; value < 256; value++)
+            {
+                tables_[table][value] ^= (value >> bit & 1) != 0 ? moved : 0;
+            }
+        }
+    }
+}
+
+/**
+ * Get the checksum with one more piece
+ */
+uint32_t CrcJoiner::join(uint32_t first, uint32_t second) const
+{
+    return tables_[0][first & 0xff] ^ tables_[1][first >> 8 & 0xff] ^ tables_[2][first >> 16 & 0xff] ^ tables_[3][first >> 24] ^ second;
 }
 
 Sha256::Sha256() : context_(EVP_MD_CTX_new())

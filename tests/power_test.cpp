@@ -427,3 +427,56 @@ KURA_TEST(acknowledged_writes_survive_a_power_cut)
 
     KURA_CHECK(answers > 50);
 }
+
+KURA_TEST(calls_in_the_air_survive_a_power_cut_during_snapshots)
+{
+    TempFolder folder;
+    std::string state = folder.path() + "/disk";
+    std::string point = folder.path() + "/mount";
+    kura::test::LaneBook book;
+    std::mt19937 random(13);
+
+    std::filesystem::create_directories(state);
+    std::filesystem::create_directories(point);
+
+    for (int round = 0; round < 20; round++)
+    {
+        pid_t daemon = mount(state, point, static_cast<unsigned>(round * 13 + 1));
+        int pipe_fds[2];
+
+        KURA_CHECK(::pipe(pipe_fds) == 0);
+
+        pid_t pid = ::fork();
+
+        if (pid == 0)
+        {
+            ::close(pipe_fds[0]);
+            kura::test::run_lanes(options(point + "/store"), pipe_fds[1], book.next_version(), static_cast<unsigned>(round));
+        }
+
+        ::close(pipe_fds[1]);
+
+        std::thread reader([&] { book.read(pipe_fds[0]); });
+
+        ::usleep(static_cast<useconds_t>(random() % 1500000 + 300000));
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, nullptr, 0);
+        reader.join();
+        ::close(pipe_fds[0]);
+        cut_power(daemon, point);
+
+        if (!std::filesystem::exists(state + "/store"))
+        {
+            KURA_CHECK(book.answers() == 0);
+            continue;
+        }
+
+        Loop loop({.entries = 256});
+        auto store = open_store(loop, options(state + "/store"));
+
+        book.check(loop, *store);
+        std::fprintf(stderr, "round %d: %llu answers so far\n", round, static_cast<unsigned long long>(book.answers()));
+    }
+
+    KURA_CHECK(book.answers() > 300);
+}

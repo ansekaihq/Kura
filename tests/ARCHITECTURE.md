@@ -8,6 +8,7 @@ Kura is the object store of Ansekai, built on Tsunagi (the io_uring engine; a `L
  CTest
   |-- checksum_test --\
   |-- store_test ------\
+  |-- walk_test, record_test
   |-- crash_test -------+--> support.cpp (main, registry, TempFolder, helpers) --> libkura --> Tsunagi Loop
   |-- disk_full_test --/
   '-- power_test (only with fuse3) --> spawns powercut_fs (FUSE daemon) --> state folder
@@ -15,7 +16,7 @@ store_bench (separate target, run by hand) --> libkura
 ```
 
 - Each test file plus `support.cpp` is one executable (CMake function `kura_add_test`). `KURA_TEST` registers functions at static-init time into a function-local static list in `support.cpp`. `main` runs them in order.
-- Tests use the public API (`kura/kura.hpp`) plus two private headers through the include path `../src`: `checksum.hpp` (`crc32c`, `Sha256`, `to_hex`) and `engine.hpp` (`kura::detail::failing_syncs`, a test hook read in `engine.cpp` that makes the next fsync fail).
+- Tests use the public API (`kura/kura.hpp`) plus private headers through the include path `../src`: `checksum.hpp` (`crc32c`, `Sha256`, `to_hex`), `engine.hpp` with the hooks of the tests (`failing_syncs` makes the next fsyncs fail, `room_of_disk` plays the free space, `log_tries` shortens the wait for a full disk, `before_step` runs something in the middle of a walk over the objects), and `chunk.hpp` and `encoding.hpp` to write files by hand.
 - `power_test` talks to `powercut_fs` through the file system: it mounts it with `posix_spawn`, polls `mountpoint -q`, and unmounts with `fusermount3 -u`.
 
 ## Main data flows
@@ -32,6 +33,15 @@ Crash test (process death):
 ```
 parent --fork--> child: random put/delete/compact/snapshot, writes "I", then "P"/"D" lines to a pipe
 parent: sleep, SIGKILL, read pipe (drop half last line), reopen store, compare with expected/unsure
+```
+
+Lane tests (`run_lanes` and `LaneBook` in `support.cpp`, used by `crash_test` and `power_test`): 12 calls in the air all the time, puts, deletes and uploads in parts, with snapshots and compactions between them; the parent reads the pipe on a thread, kills, reopens and checks every key.
+
+Walk test (changes in the middle of a snapshot or a compaction):
+
+```
+before_step (hook of the engine, the lock is free) -> 60 random changes by Model -> copy the folder
+end: the live store, the reopened store and every copy must hold what the Model remembers
 ```
 
 Power test (power loss):
@@ -87,14 +97,14 @@ There is no network or user input here. The tests trust the machine: they need `
 
 ## How it is tested
 
-This module is the test suite. Files: `checksum_test.cpp` (CRC32C, SHA-256), `store_test.cpp` (rules, streaming, ranges, uploads, restart, replica changes, corruption, compaction, threads, fsync failure, odd file names), `crash_test.cpp` (`kill -9`), `disk_full_test.cpp` (`RLIMIT_FSIZE`), `power_test.cpp` (power cut, failed fsync). It is not tested by itself. Without `fuse3` the `power_test` is silently not built, so a machine can skip the most important durability test.
+This module is the test suite. Files: `checksum_test.cpp` (CRC32C, SHA-256), `store_test.cpp` (rules, streaming, ranges, uploads, restart, replica changes, corruption, compaction, threads, fsync failure, odd file names), `walk_test.cpp` (changes during a snapshot and a compaction), `record_test.cpp` (records that no store wrote), `crash_test.cpp` (`kill -9`), `disk_full_test.cpp` (`RLIMIT_FSIZE` and the reserve), `power_test.cpp` (power cut, failed fsync). It is not tested by itself. Without `fuse3` the `power_test` is silently not built, so a machine can skip the most important durability test.
 
 ## How to add or change
 
 1. New test in an existing binary: add `KURA_TEST(name) { ... }`, use `wait<>` and `KURA_CHECK`. No CMake change.
 2. New binary: new `.cpp` with `support.hpp`, add `kura_add_test(name file.cpp)`. Do not write `main`.
 3. New fault in the fake disk: add state and an env variable in `powercut_fs.cpp` (like `fail_at`), apply it in the FUSE function, set it in `power_test.cpp` before `mount`, unset after.
-4. New random action: edit `child` in both `crash_test.cpp` and `power_test.cpp` (copies, keep equal), write an `I` line before and a result line after, teach the parser.
+4. New random action: add it to `Lane` in `support.cpp` (both lane tests get it) and to `Model` in `walk_test.cpp`. For the tests with one call at a time edit `child` in both `crash_test.cpp` and `power_test.cpp` (copies, keep equal). Write an `I` line before and a result line after, teach the parser.
 5. New benchmark phase: a lambda for `on_threads` in `store_bench.cpp`, reuse `put_many` and `read_many`.
 
 Keep in mind: `next_version` must only grow; the tests `a_segment_number_is_never_given_twice` and `small_objects_survive_a_lost_segment` encode engine rules, so changing those rules breaks them on purpose; moving `engine.hpp` or `checksum.hpp` breaks the tests.

@@ -16,7 +16,7 @@ Linux, a C++23 compiler, CMake and liburing. Tsunagi is found next to Kura (`../
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
-`-DKURA_SANITIZE=ON` builds with the address and undefined behavior sanitizers.
+`-DKURA_SANITIZE=ON` builds with the address and undefined behavior sanitizers, `-DCMAKE_CXX_FLAGS=-fsanitize=thread` with the thread sanitizer. A change to the threads or the lock needs a run with the second one.
 
 ## Test
 
@@ -50,7 +50,7 @@ Public headers in `include/`, code in `src/`, a test in `tests/` for each change
 
 ## Changelog
 
-This repo has no `CHANGELOG.md` yet. When it gets one, every change adds one line under `## Unreleased` (create that heading at the top if it is missing).
+Every change adds one line under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md) (create that heading at the top if it is missing).
 
 **Never bump a version or make a tag yourself.** Versions are raised by the maintainer, who merges the Unreleased lines into a new version section. Do not edit version numbers in `package.json`, `CMakeLists.txt` or similar files.
 

@@ -1,7 +1,9 @@
 #pragma once
 
 #include "checksum.hpp"
+#include "chunk.hpp"
 #include "kura/store.hpp"
+#include "worker.hpp"
 
 #include "tsunagi/core/loop.hpp"
 #include "tsunagi/core/timer.hpp"
@@ -9,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -19,7 +22,7 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <thread>
+#include <system_error>
 #include <vector>
 
 namespace kura::detail
@@ -27,12 +30,14 @@ namespace kura::detail
     // Tests make this many fsyncs of files fail, like a disk that lost the pages it held; the store itself never sets it
     inline std::atomic<int> failing_syncs{0};
 
-    // Magic, length and checksum before the bytes of every chunk
-    inline constexpr std::size_t kChunkHeader = 12;
+    // Tests give the disk so much room, below zero the store asks the disk
+    inline std::atomic<int64_t> room_of_disk{-1};
 
-    // An object of one chunk up to this size also travels inside its log record
-    // Its answer then waits for one fsync of the log instead of the segment and then the log
-    inline constexpr std::size_t kInlineLimit = 64 * 1024;
+    // A record of the log that can't be written is tried this many times, a second apart, before its caller hears of it; tests don't wait so long
+    inline std::atomic<int> log_tries{60};
+
+    // Tests run something before every step of a walk over the objects, at places where the lock is free
+    inline std::function<void()> before_step;
 
     // Inline bytes count this much less toward the next snapshot, they make a replay read more but apply nothing more
     inline constexpr uint64_t kInlineWeight = 16;
@@ -48,11 +53,14 @@ namespace kura::detail
         bool operator==(const Location &) const = default;
     };
 
+    // An object in the memory never changes, a new version takes its place: who holds one can read it without the lock
     struct Object
     {
         ObjectInfo info;
         std::vector<Location> chunks;
     };
+
+    using ObjectMap = std::map<std::string, std::shared_ptr<const Object>, std::less<>>;
 
     struct Part
     {
@@ -67,6 +75,15 @@ namespace kura::detail
         std::string key;
         PutOptions options;
         std::map<uint32_t, Part> parts;
+        uint64_t bytes = 0;                          // What the parts hold
+        std::chrono::steady_clock::time_point used;  // When somebody last wrote a part, a start of the store counts too
+    };
+
+    // A place in a walk over all the objects, it goes on behind the last one it gave
+    struct Cursor
+    {
+        std::string bucket;
+        std::string key;
     };
 
     // A file that chunks are added to, readers keep it alive so compaction can drop it under them
@@ -106,16 +123,17 @@ namespace kura::detail
     // A record on its way to the log; one that failed, like on a full disk, is written again at the same place
     struct LogWrite
     {
-        std::shared_ptr<tsunagi::fs::File> file;
+        std::unique_ptr<tsunagi::fs::File> file; // Of the loop that writes right now
         std::shared_ptr<std::string> record;
         std::shared_ptr<LogFile> log;
         uint64_t file_offset = 0;
         uint64_t start = 0;
         uint64_t end = 0;
-        tsunagi::Loop *loop = nullptr;
+        tsunagi::Loop *loop = nullptr; // Of the caller, only the first try runs there
         DoneCallback callback;
+        bool answered = false; // Somebody told the caller or is about to, a record without room goes on with its tries after that
         int tries = 0;
-        std::unique_ptr<tsunagi::Timer> timer;
+        std::unique_ptr<tsunagi::Timer> timer; // Of the loop of the keeper
     };
 
     struct Allocation
@@ -158,20 +176,12 @@ namespace kura::detail
     struct Repair
     {
         uint32_t segment = 0;
-        uint64_t offset = 0; // Of the header
-        std::string bytes;   // Header and payload
+        uint64_t offset = 0;    // Of the header
+        std::string_view bytes; // Header and payload, they lie in the log that is being read
     };
 
-    // Moves one chunk of an object to its new place
-    struct Relocation
-    {
-        std::string bucket;
-        std::string key;
-        uint64_t sequence = 0; // Of the object, a newer version is left alone
-        uint32_t index = 0;
-        Location from;
-        Location to;
-    };
+    // Did a write fail because there was no room for it
+    bool is_full(std::error_code problem);
 
     // Runs a function on the thread of a loop, at once if it is the current one
     void run_on(tsunagi::Loop *target, tsunagi::Loop *current, std::function<void()> function);
@@ -183,6 +193,10 @@ namespace kura::detail
 
         // Destructor, stops the thread of the syncs
         ~Engine();
+
+        // Stop the work the store does on its own, a snapshot and the tries of a record that waits for room
+        // Nothing of it touches the folder after the call, writers that are still open can finish
+        void close();
 
         Engine(const Engine &) = delete;
         Engine &operator=(const Engine &) = delete;
@@ -203,6 +217,8 @@ namespace kura::detail
         std::expected<ListPage, Error> list(std::string_view bucket, std::string_view prefix, std::string_view after, std::size_t limit) const;
 
         void begin_upload(tsunagi::Loop &loop, std::string bucket, std::string key, PutOptions options, Callback<std::string> callback);
+        std::expected<UploadInfo, Error> find_upload(std::string_view upload) const;
+        std::vector<UploadInfo> uploads(std::string_view bucket) const;
         std::expected<ObjectWriter, Error> put_part(tsunagi::Loop &loop, std::string upload, uint32_t number);
         void complete_upload(tsunagi::Loop &loop, std::string upload, std::vector<uint32_t> parts, Callback<ObjectInfo> callback);
         void abort_upload(tsunagi::Loop &loop, std::string upload, DoneCallback callback);
@@ -212,8 +228,8 @@ namespace kura::detail
         void snapshot(tsunagi::Loop &loop, DoneCallback callback);
         Stats stats() const;
 
-        // For writers: get room for a chunk in the current segment
-        void allocate(tsunagi::Loop &loop, uint64_t bytes, Callback<Allocation> callback);
+        // For writers: get room for a chunk in the current segment, share is the part of the reserve that must stay free after it
+        void allocate(tsunagi::Loop &loop, uint64_t bytes, uint64_t share, Callback<Allocation> callback);
 
         // For writers: a chunk is written, the result is what sync_data has to reach
         uint64_t mark_written(uint32_t segment);
@@ -236,15 +252,39 @@ namespace kura::detail
         void commit(tsunagi::Loop &loop, RecordType type, std::string payload, Check check, std::function<void()> after_apply, DoneCallback callback,
                     uint64_t inline_bytes = 0);
 
-        // Write a record of the log, and what came of it: the sync, a try again a little later, or the end of the store
-        void write_log(std::shared_ptr<LogWrite> job);
-        void logged(std::shared_ptr<LogWrite> job, bool written);
+        // Write a record of the log on a loop, and what came of it: the sync, a try again a little later, or the end of the store
+        void write_log(std::shared_ptr<LogWrite> job, tsunagi::Loop &loop);
+        void logged(std::shared_ptr<LogWrite> job, tsunagi::Loop &loop, std::error_code problem);
+        void retry_log(std::shared_ptr<LogWrite> job, tsunagi::Loop &loop);
 
         // Change the memory by a record, the log replay uses the same function
-        void apply(RecordType type, uint64_t sequence, std::string_view payload);
+        // A record that no store wrote changes nothing and gives false
+        bool apply(RecordType type, uint64_t sequence, std::string_view payload);
 
         void count_chunks(const std::vector<Location> &chunks, int64_t sign, bool upload);
-        void put_object(Object object, uint64_t sequence);
+
+        // Put an object in the memory in place of its old version, or take one out, the segments and the numbers follow
+        void place_object(ObjectMap &objects, Object object);
+        void drop_object(ObjectMap &objects, ObjectMap::iterator object);
+
+        // Get an object, empty if there is none
+        std::expected<std::shared_ptr<const Object>, Error> find_object(std::string_view bucket, std::string_view key) const;
+
+        // Give a reader the segments of its range, false if one of them is gone or ends before its chunk
+        bool hold_segments(ReaderCore &reader) const;
+
+        // Get the next objects of one bucket, it is empty at the end
+        // The lock is free between two steps, a walk sees every object that is there all the time
+        std::vector<std::shared_ptr<const Object>> next_objects(Cursor &cursor) const;
+
+        // Does the disk hold so many bytes more and keep a share of the reserve free
+        bool has_room(uint64_t bytes, uint64_t share) const;
+
+        // Forget uploads, then goes on when the log let go of all of them or refused to
+        void abort_uploads(tsunagi::Loop &loop, std::vector<std::string> ids, std::function<void()> then);
+
+        // Get the uploads that got no part for too long
+        std::vector<std::string> old_uploads() const;
         void remember(ChangeKind kind, uint64_t sequence, const std::string &bucket, const std::string &key);
         void request_log_sync(tsunagi::Loop &loop, uint64_t end, DoneCallback callback);
         void run_data_sync(tsunagi::Loop &loop);
@@ -252,24 +292,28 @@ namespace kura::detail
         void finish_sync(SyncState &state, tsunagi::Loop &loop, uint64_t reached, bool failed);
         void open_segment(tsunagi::Loop &loop);
         void open_log(tsunagi::Loop &loop, std::function<void(bool)> done);
-        std::string encode_snapshot() const;
         bool decode_snapshot(std::string_view bytes);
-        void replay(std::string_view bytes, LogFile &log);
-        void maybe_snapshot(tsunagi::Loop &loop);
+        bool replay(std::string_view bytes, LogFile &log);
+        void maybe_snapshot();
+        void start_snapshot(DoneCallback callback);
+
+        // Run a function on the thread of the keeper, it is dropped when the store was closed
+        void on_keeper(std::function<void()> function);
 
         friend struct OpenTask;
         friend struct CompactTask;
-
-        // Pick the segments to compact, the caller holds the lock
-        void choose(CompactTask &task, double live_below);
+        friend struct SnapshotTask;
 
         Options options_;
         mutable std::mutex mutex_;
 
         // Memory of the store
-        std::map<std::string, std::map<std::string, Object, std::less<>>, std::less<>> buckets_;
+        std::map<std::string, ObjectMap, std::less<>> buckets_;
         std::map<std::string, Upload, std::less<>> uploads_;
         std::deque<Change> changes_;
+        std::size_t changes_bytes_ = 0; // What the names in them take
+        uint64_t object_count_ = 0;
+        uint64_t object_bytes_ = 0;
         uint64_t sequence_ = 0;
         uint64_t snapshot_sequence_ = 0;
 
@@ -290,17 +334,22 @@ namespace kura::detail
         int stalled_ = 0;     // Records of the log that failed and wait to be written again, nothing new is taken meanwhile
         std::set<std::shared_ptr<LogWrite>> log_retries_;
         bool replaying_ = false;
-        std::vector<Repair> repairs_; // Filled by a replay, the open writes them before anything else
+        std::vector<Repair> repairs_; // Filled by the replay of a log, the open writes them before it goes on
         uint64_t log_since_snapshot_ = 0;
         bool snapshotting_ = false;
+        std::chrono::steady_clock::time_point next_snapshot_; // After one that failed the next one waits
         std::unique_ptr<tsunagi::fs::File> root_folder_;
         std::unique_ptr<tsunagi::fs::File> data_folder_;
         std::unique_ptr<tsunagi::fs::File> log_folder_;
 
         // Rounds of fsync run on a loop of their own, a loop of a caller can stop turning when its own work is done
         // and a round that it started would then never answer the waiters of the other loops
-        tsunagi::Loop *sync_loop_ = nullptr;
-        std::thread sync_thread_;
+        std::unique_ptr<Worker> syncer_;
+
+        // Snapshots run on another one: a commit starts them, and neither its caller nor the fsyncs wait for all the objects
+        // A record of the log that waits for room is tried again there too
+        // It is empty once the store was closed
+        std::unique_ptr<Worker> keeper_;
 
         // Durability
         uint64_t written_generation_ = 0;
@@ -325,6 +374,7 @@ namespace kura::detail
         std::string upload; // A part when this is set
         uint32_t number = 0;
 
+        std::unique_ptr<tsunagi::fs::File> file; // Of the chunk that is on its way to the disk
         std::shared_ptr<std::string> chunk; // Room for the header first, then the bytes
         std::shared_ptr<std::string> inline_chunk; // The only chunk of a small object, with its header
         std::vector<Location> chunks;
@@ -340,21 +390,32 @@ namespace kura::detail
 
     struct ReaderCore : std::enable_shared_from_this<ReaderCore>
     {
-        std::shared_ptr<Engine> engine;
+        using Bytes = std::shared_ptr<std::string>;
+
         tsunagi::Loop *loop = nullptr;
         bool dropped = false;
         bool busy = false;
 
-        ObjectInfo info;
-        std::vector<Location> chunks;
-        std::vector<uint64_t> starts; // Offset of every chunk in the object
-        std::vector<std::shared_ptr<Segment>> segments;
+        std::shared_ptr<const Object> object;
+        std::map<uint32_t, std::shared_ptr<Segment>> segments; // Of the range
         uint64_t position = 0;
         uint64_t end = 0;
+        std::size_t index = 0; // The chunk of the position
+        uint64_t start = 0;    // Its offset in the object
 
-        std::shared_ptr<std::string> cache; // The last chunk that was read
-        std::size_t cached = SIZE_MAX;
+        std::unique_ptr<tsunagi::fs::File> file; // Of the read that is running
+
+        Bytes cache;             // Bytes of that chunk, empty when the range needs none of them anymore
+        uint64_t cache_from = 0; // Their offset in the chunk
 
         void read(std::span<char> buffer, Callback<std::size_t> callback);
+
+        // Fill the cache with the whole chunk, or with the blocks that hold a part of it
+        void load(std::function<void(std::optional<Error>)> done);
+        void load_chunk(std::function<void(std::optional<Error>)> done);
+        void load_blocks(uint64_t from, uint64_t to, std::function<void(std::optional<Error>)> done);
+
+        // Read bytes of the current chunk or behind it, it is empty when the segment ends before them
+        void fetch(uint64_t from, std::size_t size, Callback<Bytes> done);
     };
 } // namespace kura::detail

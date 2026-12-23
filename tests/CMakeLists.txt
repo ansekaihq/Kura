@@ -13,6 +13,8 @@ endfunction()
 
 kura_add_test(checksum_test checksum_test.cpp)
 kura_add_test(store_test store_test.cpp)
+kura_add_test(walk_test walk_test.cpp)
+kura_add_test(record_test record_test.cpp)
 kura_add_test(crash_test crash_test.cpp)
 kura_add_test(disk_full_test disk_full_test.cpp)
 

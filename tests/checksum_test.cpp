@@ -1,4 +1,5 @@
 #include "checksum.hpp"
+#include "chunk.hpp"
 #include "support.hpp"
 
 using kura::detail::crc32c;
@@ -35,6 +36,59 @@ KURA_TEST(crc32c_matches_the_standard)
     std::string flipped = bytes;
     flipped[777] ^= 1;
     KURA_CHECK(crc32c(flipped) != crc32c(bytes));
+}
+
+KURA_TEST(checksums_of_two_pieces_join)
+{
+    std::string bytes = kura::test::pattern(200003, 4);
+
+    // The first piece can come last, like the header of a file that counts what is behind it
+    for (std::size_t split : {0u, 1u, 32u, 65536u, 70000u, 200002u, 200003u})
+    {
+        std::string_view first = std::string_view(bytes).substr(0, split);
+        std::string_view second = std::string_view(bytes).substr(split);
+
+        KURA_CHECK(kura::detail::crc32c_join(crc32c(first), crc32c(second), second.size()) == crc32c(bytes));
+    }
+
+    // Many pieces of one size, from nothing on
+    kura::detail::CrcJoiner joiner(1000);
+    uint32_t joined = 0;
+
+    for (std::size_t offset = 0; offset < 200000; offset += 1000)
+    {
+        joined = joiner.join(joined, crc32c(std::string_view(bytes).substr(offset, 1000)));
+        KURA_CHECK(joined == crc32c(std::string_view(bytes).substr(0, offset + 1000)));
+    }
+}
+
+KURA_TEST(a_sealed_chunk_has_the_checksum_of_its_bytes)
+{
+    using namespace kura::detail;
+
+    for (std::size_t length : {std::size_t(1), kInlineLimit, kInlineLimit + 1, 5 * kBlockSize, 1024 * std::size_t(1024) + 7})
+    {
+        std::string bytes = kura::test::pattern(length, 6);
+        std::string chunk = std::string(kChunkHeader, '\0') + bytes;
+        uint32_t crc = seal_chunk(chunk);
+
+        KURA_CHECK(crc == crc32c(bytes) && chunk.size() == chunk_space(length) && chunk.substr(kChunkHeader, length) == bytes);
+
+        std::string behind = chunk.substr(kChunkHeader + length);
+        auto blocks = decode_blocks(behind, length, crc);
+
+        KURA_CHECK(blocks.size() == (length > kInlineLimit ? (length + kBlockSize - 1) / kBlockSize : 0));
+
+        for (std::size_t block = 0; block < blocks.size(); block++)
+        {
+            KURA_CHECK(blocks[block] == crc32c(std::string_view(bytes).substr(block * kBlockSize, kBlockSize)));
+        }
+
+        // They count only for the chunk they were made for, and only whole
+        KURA_CHECK(decode_blocks(behind, length, crc + 1).empty());
+        KURA_CHECK(decode_blocks(std::string(behind.size(), '\0'), length, crc).empty());
+        KURA_CHECK(decode_blocks(std::string_view(behind).substr(0, behind.size() / 2), length, crc).empty());
+    }
 }
 
 KURA_TEST(sha256_matches_the_standard)

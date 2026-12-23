@@ -1,16 +1,23 @@
+#include "engine.hpp"
 #include "support.hpp"
 
 #include <sys/resource.h>
 
 #include <csignal>
 #include <filesystem>
+#include <thread>
 
 using tsunagi::Loop;
 using tsunagi::LoopOptions;
+using kura::Callback;
+using kura::CompactResult;
 using kura::Error;
+using kura::ObjectInfo;
 using kura::Options;
 using kura::test::open_store;
+using kura::test::pattern;
 using kura::test::put;
+using kura::test::read;
 using kura::test::TempFolder;
 using kura::test::wait;
 
@@ -101,4 +108,222 @@ KURA_TEST(a_full_disk_holds_changes_until_it_has_room)
     KURA_CHECK(!store->head("saves", "gone").has_value());
     KURA_CHECK(store->head("saves", "kept").has_value());
     KURA_CHECK(store->head("saves", "after").has_value());
+}
+
+KURA_TEST(a_disk_that_stays_full_breaks_nothing)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    auto store = open_store(loop, small(folder.path()));
+
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "saves", done); }).has_value());
+    put(loop, *store, "saves", "gone", "a save that goes");
+
+    std::signal(SIGXFSZ, SIG_IGN);
+    limit_files(log_size(folder.path()));
+    kura::detail::log_tries = 2;
+
+    // Nobody waits for ever, the caller hears that there is no room
+    auto removed = wait<void>(loop, [&](kura::DoneCallback done) { store->remove(loop, "saves", "gone", done); });
+
+    KURA_CHECK(!removed.has_value() && removed.error() == Error::NoSpace);
+    KURA_CHECK(!wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "other", done); }).has_value());
+
+    // A snapshot would need the record too, it gives up with the others and leaves nothing behind
+    KURA_CHECK(!wait<void>(loop, [&](kura::DoneCallback done) { store->snapshot(loop, done); }).has_value());
+
+    limit_files(RLIM_INFINITY);
+
+    // The same store takes changes again as soon as the record found its room, nobody has to start it again
+    for (int waited = 0; !wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "other", done); }).has_value(); waited++)
+    {
+        KURA_CHECK(waited < 500);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    kura::detail::log_tries = 60;
+    put(loop, *store, "saves", "after", "a save after the full disk");
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->snapshot(loop, done); }).has_value());
+    KURA_CHECK(!std::filesystem::exists(folder.path() + "/snapshot.tmp"));
+
+    store.reset();
+    store = open_store(loop, small(folder.path()));
+
+    KURA_CHECK(!store->head("saves", "gone").has_value() && store->head("saves", "after").has_value() && store->buckets().size() == 2);
+}
+
+KURA_TEST(a_store_that_is_dropped_on_a_full_disk_writes_nothing_later)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    auto store = open_store(loop, small(folder.path()));
+
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "saves", done); }).has_value());
+    put(loop, *store, "saves", "a", "first");
+    put(loop, *store, "saves", "b", "second");
+
+    std::signal(SIGXFSZ, SIG_IGN);
+
+    uintmax_t size = log_size(folder.path());
+    std::optional<std::expected<void, Error>> removed;
+    bool done = false;
+
+    limit_files(size);
+    store->remove(loop, "saves", "a", [&](std::expected<void, Error> result)
+    {
+        removed = result;
+        done = true;
+    });
+
+    // The first try failed for sure, the next one is on its way when the store goes
+    tsunagi::Timer later(loop);
+    bool waited = false;
+
+    later.after(std::chrono::milliseconds(1000), [&] { waited = true; });
+    kura::test::drive(loop, waited);
+    KURA_CHECK(!done);
+    store.reset();
+    limit_files(RLIM_INFINITY);
+
+    // Its caller hears of it, and another store works in the folder at once
+    kura::test::drive(loop, done);
+    KURA_CHECK(!removed->has_value());
+    store = open_store(loop, small(folder.path()));
+
+    auto kept = store->head("saves", "a").has_value();
+
+    put(loop, *store, "saves", "c", "third");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    store.reset();
+    store = open_store(loop, small(folder.path()));
+
+    KURA_CHECK(store->head("saves", "a").has_value() == kept && *read(loop, *store, "saves", "b") == "second" && *read(loop, *store, "saves", "c") == "third");
+}
+
+KURA_TEST(new_objects_leave_room_for_the_rest)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    Options options = small(folder.path());
+
+    options.keep_free = 1024 * 1024;
+
+    auto store = open_store(loop, options);
+    auto put_error = [&](std::size_t size)
+    {
+        auto info = wait<ObjectInfo>(loop, [&](Callback<ObjectInfo> done) { store->put_bytes(loop, "saves", "new", std::string(size, 'x'), {}, done); });
+
+        return info ? std::optional<Error>() : info.error();
+    };
+
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "saves", done); }).has_value());
+    put(loop, *store, "saves", "old", pattern(200000, 1));
+    put(loop, *store, "saves", "older", pattern(200000, 2));
+
+    // Less than what new objects have to leave
+    kura::detail::room_of_disk = 1000 * 1024;
+    KURA_CHECK(put_error(100) == Error::NoSpace);
+    KURA_CHECK(put_error(300000) == Error::NoSpace);
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->snapshot(loop, done); }).error() == Error::NoSpace);
+
+    // An object without bytes costs a record too
+    kura::detail::room_of_disk = 500 * 1024;
+    KURA_CHECK(put_error(0) == Error::NoSpace);
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "more", done); }).error() == Error::NoSpace);
+
+    // Reads and deletes never stop, that is how room comes back
+    kura::detail::room_of_disk = 0;
+    KURA_CHECK(*read(loop, *store, "saves", "old") == pattern(200000, 1));
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->remove(loop, "saves", "old", done); }).has_value());
+
+    kura::detail::room_of_disk = 2 * 1024 * 1024;
+    KURA_CHECK(!put_error(100).has_value() && !put_error(0).has_value());
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->snapshot(loop, done); }).has_value());
+    kura::detail::room_of_disk = -1;
+}
+
+KURA_TEST(compaction_works_with_the_room_there_is)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    Options options = small(folder.path());
+
+    options.keep_free = 0;
+    options.chunk_size = 256 * 1024; // Every object is one chunk
+
+    auto store = open_store(loop, options);
+    auto compact = [&] { return wait<CompactResult>(loop, [&](Callback<CompactResult> done) { store->compact(loop, 0.9, done); }); };
+
+    KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "saves", done); }).has_value());
+
+    // Three segments with 5 objects each: the first loses all of them, the second three and the third two
+    for (int index = 0; index < 15; index++)
+    {
+        put(loop, *store, "saves", std::to_string(index), pattern(200000, static_cast<uint64_t>(index)));
+    }
+
+    put(loop, *store, "saves", "last", pattern(100000, 99));
+    KURA_CHECK(store->stats().segments == 4);
+
+    for (int index : {0, 1, 2, 3, 4, 5, 6, 7, 10, 11})
+    {
+        KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->remove(loop, "saves", std::to_string(index), done); }).has_value());
+    }
+
+    // Without any room only the segment that needs no copies goes, after that the call says why nothing happens
+    kura::detail::room_of_disk = 0;
+    KURA_CHECK(compact()->segments == 1);
+    KURA_CHECK(compact().error() == Error::NoSpace);
+
+    // Room for the copies of two objects but not of three
+    kura::detail::room_of_disk = 500000;
+    KURA_CHECK(compact()->segments == 1);
+    KURA_CHECK(compact().error() == Error::NoSpace);
+
+    kura::detail::room_of_disk = -1;
+    KURA_CHECK(compact()->segments == 1);
+
+    for (int index : {8, 9, 12, 13, 14})
+    {
+        KURA_CHECK(*read(loop, *store, "saves", std::to_string(index)) == pattern(200000, static_cast<uint64_t>(index)));
+    }
+}
+
+KURA_TEST(a_segment_stays_until_the_log_let_go_of_it)
+{
+    TempFolder folder;
+    Loop loop(kLoop);
+    std::string segment = folder.path() + "/data/00000001.seg";
+
+    {
+        auto store = open_store(loop, small(folder.path()));
+
+        KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "saves", done); }).has_value());
+        put(loop, *store, "saves", "a", pattern(200000, 1));
+    }
+
+    auto store = open_store(loop, small(folder.path()));
+
+    std::signal(SIGXFSZ, SIG_IGN);
+    limit_files(0);
+
+    // The delete waits for room in the log, a crash now brings the object back and its bytes have to be there
+    bool removed = false;
+    bool compacted = false;
+
+    store->remove(loop, "saves", "a", [&](std::expected<void, Error> result) { removed = result.has_value(); });
+    store->compact(loop, 0.5, [&](std::expected<CompactResult, Error> result) { compacted = result.has_value() && result->segments == 1; });
+
+    tsunagi::Timer later(loop);
+    bool looked = false;
+
+    later.after(std::chrono::milliseconds(400), [&]
+    {
+        KURA_CHECK(!removed && !compacted && std::filesystem::exists(segment));
+        limit_files(RLIM_INFINITY);
+        looked = true;
+    });
+
+    kura::test::drive(loop, compacted);
+    KURA_CHECK(looked && removed && !std::filesystem::exists(segment));
 }

@@ -8,6 +8,7 @@ Kura, Ansekai'nin nesne deposudur; Tsunagi (io_uring motoru; `Loop` tek bir olay
  CTest
   |-- checksum_test --\
   |-- store_test ------\
+  |-- walk_test, record_test
   |-- crash_test -------+--> support.cpp (main, kayıt listesi, TempFolder, yardımcılar) --> libkura --> Tsunagi Loop
   |-- disk_full_test --/
   '-- power_test (yalnızca fuse3 varsa) --> powercut_fs (FUSE süreci) başlatır --> state klasörü
@@ -15,7 +16,7 @@ store_bench (ayrı hedef, elle çalışır) --> libkura
 ```
 
 - Her test dosyası ile `support.cpp` birlikte tek bir çalıştırılabilir dosya olur (CMake fonksiyonu `kura_add_test`). `KURA_TEST`, fonksiyonları statik başlatma sırasında `support.cpp` içindeki fonksiyon-içi statik listeye kaydeder. `main` onları sırayla çalıştırır.
-- Testler açık API'yi (`kura/kura.hpp`) kullanır; ek olarak `../src` include yolu ile iki özel header'a erişir: `checksum.hpp` (`crc32c`, `Sha256`, `to_hex`) ve `engine.hpp` (`kura::detail::failing_syncs`; `engine.cpp` içinde okunan, sıradaki fsync'i bozan test kancası).
+- Testler açık API'yi (`kura/kura.hpp`) kullanır; ek olarak `../src` include yolu ile özel header'lara erişir: `checksum.hpp` (`crc32c`, `Sha256`, `to_hex`), `engine.hpp` ile testlerin kancaları (`failing_syncs` sıradaki fsync'leri bozar, `room_of_disk` boş yeri oynar, `log_tries` dolu bir diski bekleme süresini kısaltır, `before_step` nesnelerin üzerindeki bir gezintinin ortasında bir şey çalıştırır) ve dosyaları elle yazmak için `chunk.hpp` ile `encoding.hpp`.
 - `power_test`, `powercut_fs` ile dosya sistemi üzerinden konuşur: `posix_spawn` ile mount eder, `mountpoint -q` ile bekler, `fusermount3 -u` ile ayırır.
 
 ## Ana veri akışları
@@ -32,6 +33,15 @@ Crash testi (süreç ölümü):
 ```
 ebeveyn --fork--> çocuk: rastgele put/delete/compact/snapshot, pipe'a "I", sonra "P"/"D" satırları yazar
 ebeveyn: uyur, SIGKILL, pipe'ı okur (yarım son satırı atar), depoyu yeniden açar, expected/unsure ile karşılaştırır
+```
+
+Lane testleri (`support.cpp` içindeki `run_lanes` ve `LaneBook`, `crash_test` ve `power_test` kullanır): her an havada 12 çağrı, put'lar, silmeler ve parçalı upload'lar, aralarında snapshot ve compaction'lar; ebeveyn pipe'ı bir thread'de okur, öldürür, yeniden açar ve her anahtarı denetler.
+
+Walk testi (bir snapshot'ın ya da compaction'ın ortasındaki değişiklikler):
+
+```
+before_step (motorun kancası, kilit boş) -> Model ile 60 rastgele değişiklik -> klasörü kopyala
+son: canlı depo, yeniden açılan depo ve her kopya Model'in hatırladığını tutmalı
 ```
 
 Power testi (elektrik kaybı):
@@ -87,14 +97,14 @@ Burada ağ ya da kullanıcı girdisi yok. Testler makineye güvenir: `/tmp` yazm
 
 ## Nasıl test edilir
 
-Bu modül zaten test takımının kendisidir. Dosyalar: `checksum_test.cpp` (CRC32C, SHA-256), `store_test.cpp` (kurallar, akış, aralıklar, upload'lar, yeniden başlatma, replica değişiklikleri, bozulma, compaction, thread'ler, fsync hatası, garip dosya adları), `crash_test.cpp` (`kill -9`), `disk_full_test.cpp` (`RLIMIT_FSIZE`), `power_test.cpp` (elektrik kesintisi, başarısız fsync). Kendi başına test edilmez. `fuse3` yoksa `power_test` sessizce derlenmez; yani bir makine en önemli dayanıklılık testini atlayabilir.
+Bu modül zaten test takımının kendisidir. Dosyalar: `checksum_test.cpp` (CRC32C, SHA-256), `store_test.cpp` (kurallar, akış, aralıklar, upload'lar, yeniden başlatma, replica değişiklikleri, bozulma, compaction, thread'ler, fsync hatası, garip dosya adları), `walk_test.cpp` (snapshot ve compaction sırasındaki değişiklikler), `record_test.cpp` (hiçbir deponun yazmadığı kayıtlar), `crash_test.cpp` (`kill -9`), `disk_full_test.cpp` (`RLIMIT_FSIZE` ve yedek alan), `power_test.cpp` (elektrik kesintisi, başarısız fsync). Kendi başına test edilmez. `fuse3` yoksa `power_test` sessizce derlenmez; yani bir makine en önemli dayanıklılık testini atlayabilir.
 
 ## Nasıl eklenir ya da değiştirilir
 
 1. Var olan ikiliye yeni test: `KURA_TEST(name) { ... }` ekle, `wait<>` ve `KURA_CHECK` kullan. CMake değişmez.
 2. Yeni ikili: `support.hpp` kullanan yeni `.cpp` yaz, `kura_add_test(name file.cpp)` ekle. `main` yazma.
 3. Sahte diske yeni hata: `powercut_fs.cpp` içinde durum ve env değişkeni ekle (`fail_at` gibi), ilgili FUSE fonksiyonunda uygula, `power_test.cpp` içinde `mount`'tan önce ayarla, sonra sil.
-4. Yeni rastgele eylem: `crash_test.cpp` ve `power_test.cpp` içindeki `child` fonksiyonunu düzenle (kopyalar, eşit tut), önce `I` satırı, sonra sonuç satırı yaz, ayrıştırıcıya öğret.
+4. Yeni rastgele eylem: `support.cpp` içindeki `Lane`'e (iki lane testi de alır) ve `walk_test.cpp` içindeki `Model`'e ekle. Çağrıları tek tek yapan testler için `crash_test.cpp` ve `power_test.cpp` içindeki `child` fonksiyonunu düzenle (kopyalar, eşit tut). Önce `I` satırı, sonra sonuç satırı yaz, ayrıştırıcıya öğret.
 5. Yeni benchmark aşaması: `store_bench.cpp` içinde `on_threads` için bir lambda yaz, `put_many` ve `read_many`'yi yeniden kullan.
 
 Aklında olsun: `next_version` yalnızca artmalı; `a_segment_number_is_never_given_twice` ve `small_objects_survive_a_lost_segment` motor kurallarını kodlar, o kuralları değiştirmek onları bilerek bozar; `engine.hpp` ya da `checksum.hpp` taşınırsa testler kırılır.

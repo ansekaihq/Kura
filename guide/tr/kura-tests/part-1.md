@@ -6,7 +6,7 @@ Kura, Ansekai'nin nesne deposudur (object store) (Ansekai, oyun backend platform
 
 Bu bölüm, Kura'yı denetleyen ve ölçen her şeyi kapsar:
 
-- `Kura/tests/`: altı test programı (`checksum_test`, `store_test`, `crash_test`, `disk_full_test`, `power_test`), küçük bir ortak test araç takımı (`support.hpp` / `support.cpp`), bunları derleyen CMake dosyası ve elektrik kesintisini taklit edebilen sahte bir dosya sistemi (`powercut/powercut_fs.cpp`).
+- `Kura/tests/`: yedi test programı (`checksum_test`, `store_test`, `walk_test`, `record_test`, `crash_test`, `disk_full_test`, `power_test`), küçük bir ortak test araç takımı (`support.hpp` / `support.cpp`), bunları derleyen CMake dosyası ve elektrik kesintisini taklit edebilen sahte bir dosya sistemi (`powercut/powercut_fs.cpp`).
 - `Kura/benchmarks/store_bench.cpp`: bir deponun gerçek diskte ne kadar hızlı olduğunu ölçen program. Kendiliğinden hiçbir şey onu çalıştırmaz.
 
 Test çerçevesi (framework) yoktur (GoogleTest yok). Proje kendi çok küçük çerçevesini yazar: `KURA_TEST(name)` makrosu bir fonksiyonu kaydeder, `KURA_CHECK(cond)` makrosu koşul yanlışsa süreci durdurur (abort), `support.cpp` içindeki `main` kayıtlı bütün testleri sırayla çalıştırır. Bir kaynak dosya, bir çalıştırılabilir dosya, bir CTest testidir.
@@ -54,7 +54,7 @@ Pipe günlüğünde üç satır türü vardır: `I key version` (niyet: çağrı
 Kısa bir derleme dosyası. `Threads` paketini bulur, tek bir yardımcı fonksiyon tanımlar ve testleri kaydeder.
 
 #### `kura_add_test(name source)` (CMake fonksiyonu)
-`source` ile `support.cpp` dosyasından tek bir çalıştırılabilir dosya üretir, onu `kura` ve `Threads::Threads` ile bağlar, testler klasörü ve `../src` için include dizinleri ekler (böylece testler `checksum.hpp` ve `engine.hpp` gibi özel başlıkları include edebilir), `-Wall -Wextra` açar ve `add_test` ile kaydeder. Her testin `TIMEOUT` değeri 300 saniyedir. `checksum_test`, `store_test`, `crash_test`, `disk_full_test` için ve (yalnızca FUSE varsa) `power_test` için çağrılır.
+`source` ile `support.cpp` dosyasından tek bir çalıştırılabilir dosya üretir, onu `kura` ve `Threads::Threads` ile bağlar, testler klasörü ve `../src` için include dizinleri ekler (böylece testler `checksum.hpp` ve `engine.hpp` gibi özel başlıkları include edebilir), `-Wall -Wextra` açar ve `add_test` ile kaydeder. Her testin `TIMEOUT` değeri 300 saniyedir. `checksum_test`, `store_test`, `walk_test`, `record_test`, `crash_test`, `disk_full_test` için ve (yalnızca FUSE varsa) `power_test` için çağrılır.
 
 #### FUSE bloğu
 `find_package(PkgConfig)` ardından `pkg_check_modules(FUSE3 ...)`. `fuse3` varsa `powercut_fs` çalıştırılabilir dosyasını derler (C++23, `PkgConfig::FUSE3` ile bağlar), sonra `power_test` dosyasını derler, ona `KURA_POWERCUT_FS` derleme tanımını verir (`powercut_fs` ikilisinin tam yolu, bir generator expression ile) ve `power_test`'i `powercut_fs`'e bağımlı yapar. fuse3 yoksa power testi sessizce derlenmez. Neden FUSE: root gerektirmeden, senkronlanmamış veriyi unutabilen bir dosya sistemi verir.
@@ -76,9 +76,12 @@ Koşul yanlışsa `file:line: check failed: <text>` yazısını stderr'e basar v
 - `drive(loop, done)`: bool bayrak true olana kadar döngüyü çevirir. Bayrağı başka bir döngü (başka bir thread) de ayarlayabilir.
 - `wait<Value>(loop, call)` (şablon): `call` fonksiyonunu çalıştırır, ona cevabı bir `optional<expected<Value, Error>>` içinde saklayan ve bir bayrak ayarlayan bir callback verir; sonra bayrak ayarlanana kadar döngüyü `drive` eder; cevabı döndürür. `Value` `void` da olabilir (o zaman callback türü `DoneCallback` olur, testlerin yazdığı gibi). Testlerde callback'li kodu düz, sıralı koda çeviren budur. Callback hiç çağrılmazsa `wait` hiç dönmez (`KURA_WATCHDOG` bunun içindir).
 - `open_store(loop, options)`: bir depo açar, `shared_ptr<Store>` döndürür, açma başarısız olursa testi durdurur.
-- `put(loop, store, bucket, key, bytes, options)`: bütün bir nesneyi yazar ve bekler; başarısızlıkta durdurur; `ObjectInfo` döndürür.
+- `put(loop, store, bucket, key, bytes, options)`: bütün bir nesneyi yazar ve bekler; hatada abort eder; `ObjectInfo` döndürür.
+- `put_part(loop, store, upload, number, bytes)`: bütün bir parçayı yazar ve bekler; bilgisini ya da ilk hatayı döndürür.
 - `read(loop, store, bucket, key, range, piece)`: bir nesneyi (veya bir `Range` kadarını) `piece` baytlık parçalarla (varsayılan 4096) okur ve bütün baytları ya da ilk başarısız adımın (`get` veya bir `read`) `Error` değerini döndürür.
-- `pattern(size, seed)`: belirlenimci (deterministic) sözde rastgele baytlar; her seed için farklıdır.
+- `pattern(size, seed)`: belirlenimci sözde rastgele baytlar, her seed için farklı.
+- `run_lanes(options, out, first_version, seed)`: lane testlerinde öldürülen süreç, aşağıya bak.
+- `class LaneBook`: ebeveynin bütün öldürmeler boyunca lane'ler hakkında bildiği. `read(in)` bir pipe'ın satırlarını alır, `check(loop, store)` bir depoyu onlarla karşılaştırır.
 
 ### `Kura/tests/support.cpp` — her test ikilisinin gerçekleştirimi ve `main` fonksiyonu
 
@@ -112,6 +115,15 @@ Her 1 ms'de boş bir callback ile tetiklenen bir `Timer` oluşturur, sonra `done
 #### `pattern`
 xorshift64 üreteci: durum `seed * 0x9e3779b97f4a7c15 + 1` ile başlar, sonra her bayt için `state ^= state << 13; ^= >> 7; ^= << 17` yapar ve en düşük baytı alır. Aynı seed ve boyut her zaman aynı baytları verir; böylece bir test beklenen baytları saklamadan yeniden kurabilir.
 
+#### `put_part`
+`wait` üzerinden `store.put_part`, `write` ve `finish`.
+
+#### `run_lanes` ve `Lane` sınıfı
+Tek bir loop üzerinde 12 lane, her birinin kendi 6 anahtarı vardır. Bir lane çağrıları art arda yapar: bir put (küçük ya da 150 KB'a kadar), bir silme ya da ilk parçası iki kez gönderilen iki parçalı bir upload. Yani her an havada 12 çağrı vardır. Bir snapshot, sonuncusu biter bitmez başlar, bir compaction her 5 ms'de bir. Her lane bir çağrıdan önce `I key version`, sonra `P` (yanıtlandı) ya da `N` (reddedildi) yazar.
+
+#### `LaneBook::read`, `LaneBook::check`
+`read` her anahtarın son yanıtlanan sürümünü ve yanıtsız çağrıları tutar. `check` her anahtarın kendi sürümünü ya da yanıtsız çağrının bırakacağını tutmasını ve bucket'ta başka bir şey olmamasını ister.
+
 #### `main`
 `KURA_WATCHDOG` ortam değişkeni ayarlıysa `alarm(seconds)` çağırır: alarm çaldığında süreç SIGALRM ile ölür, böylece takılma orada durur ve bir hata ayıklayıcı nerede beklediğini gösterir. Sonra her testi çalıştırır, adını stderr'e basar ve en sonda `<n> tests passed` yazar. 0 döndürür. (Başarısızlıklar return'e hiç ulaşmaz: abort eder.)
 
@@ -126,6 +138,12 @@ xorshift64 üreteci: durum `seed * 0x9e3779b97f4a7c15 + 1` ile başlar, sonra he
 - `crc32c("123456789") == 0xe3069283` (standart doğrulama değeri) ve `crc32c("") == 0`.
 - Zincirleme: 500. baytta ikiye bölünen 10007 baytlık bir desen için `crc32c(second_part, crc32c(first_part))` değeri `crc32c(whole)` değerine eşittir. Yani `crc32c` fonksiyonunun ikinci argümanı o ana kadarki çalışan değerdir.
 - Tek bir bitin çevrilmesi (777. bayt) sağlama toplamını değiştirir.
+
+#### `KURA_TEST(checksums_of_two_pieces_join)`
+`crc32c_join` her bölünme için bütünün checksum'ını verir, `CrcJoiner` aynısını tek boyda 200 parça için.
+
+#### `KURA_TEST(a_sealed_chunk_has_the_checksum_of_its_bytes)`
+Sınırların etrafındaki uzunluklar için `seal_chunk`: checksum baytlarınkidir, boyut `chunk_space`'tir, `decode_blocks` her bloğun checksum'ını verir; başka bir chunk, sıfırlar ya da yarısı için hiçbir şey vermez.
 
 #### `KURA_TEST(sha256_matches_the_standard)`
 `""`, `"abc"`, 56 baytlık NIST dizgesi ve bir milyon `'a'` için bilinen özetleri (digest) kontrol eder. Sonra 100003 baytlık bir deseni 1, 63, 64, 65 ve 4096 parçalarıyla (64 baytlık blok sınırı civarında) hash'ler ve hepsinin tek seferlik özete eşit olduğunu kontrol eder.
@@ -200,9 +218,77 @@ Bir parçalı bir yükleme yapar, kapatır. Sonraki başlangıç yüklemeyi tama
 #### `strange_names_in_the_folders_are_left_alone`
 `data/` ve `log/` içine tuzak dosyalar koyar: `zzzzzzzz.seg`, `0000000g.seg`, `.DS_Store`, `zzzzzzzzzzzzzzzz.log` ve `00000009.seg` adında bir klasör. Depo açılmalı, eski veriyi okumalı, 200000 baytlık bir nesne yazmalı ve tuzağa dokunmadan bırakmalıdır. Yani dosya isimleri sıkı biçimde ayrıştırılır (yalnızca hex rakamlar) ve başka her şey yok sayılır.
 
+#### `a_small_range_reads_only_its_blocks`
+256 KiB'lık chunk'lar. Blokların ve chunk'ların üzerindeki her türden aralık doğru baytları verir. Sonra diskte tek bir blokta bir bayt çevrilir: diğer bloklardaki aralıklar yine okunur, bu bloktaki bir aralık ve bütün nesne `Corrupt` olur. Blok checksum'ları bozuksa aralık bütün chunk'a döner.
+
+#### `chunks_without_block_checksums_are_read_and_get_them_by_compaction`
+Bir chunk'ın arkasını sıfırlar, eski bir sürümün deposu gibi. Aralıklar yine okunur ve bir compaction'dan sonra kopyanın blok checksum'ları vardır: başka bir bloktaki bozuk bayt artık önemli değildir.
+
+#### `a_writer_takes_the_memory_it_needs`
+Her birinde tek bayt olan 200 yazıcı birlikte heap'te 4 MiB'ın altında kalır (`mallinfo2`). 1 bayttan büyüyen adımlarla yazılan bir nesne bütün olarak geri okunur.
+
+#### `a_part_that_is_replaced_while_it_is_joined_refuses_the_object`
+400 parçalı 40 upload. `complete_upload` çalışırken başka bir thread parçaları başka boylarda yeniden gönderir. Ya gördüğü parçalarla başarılı olur ya da `InvalidPart` verir ve her nesne, yeniden başlatmadan sonra da, bütün okunur.
+
+#### `uploads_have_limits`
+Parça numaraları, parçalar birlikte `max_object_size`, `find_upload` ve `uploads`, `max_uploads` (`TooMany`) ve eski upload'ları unutan iki yerde de `upload_lifetime`.
+
+#### `buckets_have_limits_and_take_their_uploads_along`
+`max_buckets`. Nesneleri olan bir bucket upload'larını tutar. Silinen bir bucket onları da götürür ve aynı adlı yeni bir bucket eskisinden hiçbir şey almaz.
+
+#### `pages_have_an_end`
+Limit 0, `next`'i olmayan boş bir sayfa verir. 10050 nesne iki sayfada gelir, değişiklikleri de öyle.
+
+#### `long_names_keep_fewer_changes`
+Değişikliklerde 40 MB ad: en eskiler `kept_changes`'e gelinmeden atılır.
+
+#### `a_chunk_from_a_store_with_bigger_segments_still_moves`
+Chunk'larının ihtiyacından küçük segment'lerle açılan bir depo yine compact eder.
+
+#### `the_store_follows_no_symlink`
+Başkasının bir dosyasını gösteren bir `snapshot.tmp` değiştirilir ve o dosya olduğu gibi kalır. Segment ve log adlı symlink'ler yok sayılır, symlink olan bir `snapshot` açmayı durdurur.
+
+### `Kura/tests/walk_test.cpp` — bir snapshot'ın ya da compaction'ın ortasında değişen bir depo
+
+Motorun `before_step` kancasını kullanır: nesnelerin üzerindeki bir gezintinin her adımından önce, kilit boştayken çalışan bir fonksiyon. Böylece değişiklikler şansla değil, tam önemli anlarda gelir.
+
+#### `BetweenSteps`, `Model`
+`BetweenSteps` kancayı bir kapsam için ayarlar. `Model` bir depoyu rastgele değiştirir (put'lar, silmeler, upload'lar, silinip yeniden gelen bucket'lar, compaction'lar) ve ne tutması gerektiğini hatırlar; `check` her şeyi karşılaştırır, `leave_garbage` bir compaction'a iş bırakır.
+
+#### `a_snapshot_misses_no_change_that_comes_meanwhile`
+12 seed. Bir snapshot'ın her adımından önce 60 değişiklik ve her seferinde klasörün bir kopyası; öldürülen bir süreç bunu bırakır. Canlı depo, yeniden başlatmadan sonraki depo ve her kopya modelin dediğini tutmalı ve `changes` yeniden başlatmadan sonra aynı geçmişi vermelidir.
+
+#### `compaction_moves_nothing_that_changed_meanwhile`
+Aynısı bir compaction sırasında.
+
+#### `other_threads_read_and_write_between_two_steps`
+Her adım, yazan ve okuyan başka bir thread'i bekler. Kilidi tutan bir gezinti hiç bitmezdi.
+
+#### `a_dropped_store_leaves_its_folder_alone`
+60 tur: birkaç yazmada bir snapshot alan bir depo birinin ortasında gider ve sonraki klasörü hemen açar.
+
+#### `writers_can_finish_after_their_store`
+Hâlâ açık olan bir yazıcı, son `shared_ptr<Store>` gittikten sonra bitirir.
+
+#### `short_runs_get_a_snapshot_too`
+Her biri bir snapshot için çok az yazan 40 başlangıç birlikte bir tane alır.
+
+### `Kura/tests/record_test.cpp` — hiçbir deponun yazmadığı kayıtları olan loglar
+
+Kayıtları elle yazar (`record`, `put_payload`), checksum'ları uyar.
+
+#### `an_object_that_does_not_fit_its_chunks_is_corrupt`
+Chunk'ların toplamı olmayan bir boyut, segment'inin sonunun arkasında ya da olmayan bir segment'te bir chunk, yanlış bir checksum: depo geri kalan her şeyle açılır, yalnızca bu nesne `Corrupt` verir ve silinebilir.
+
+#### `a_record_that_no_store_wrote_stops_the_open`
+Çok erken biten kayıtlar, segment'inden önce başlayan ya da taşan chunk'lar, bilinmeyen bir tür: açma `Corrupt` verir.
+
+#### `changed_records_never_break_the_process`
+Gerçek bir logun tek bir kaydı 400 kez başka baytlar alır. Depo ya açılır, okunabilir, compact ve snapshot edilebilir ya da `Corrupt` der. Sanitizer'larla çalıştır.
+
 ### `Kura/tests/crash_test.cpp` — cevabı verilmiş yazmalar `kill -9` sonrası da kalır
 
-Yalnızca tek bir test. Gerçek süreçler kullanır: `fork`, bir pipe, `SIGKILL`.
+İki test. Gerçek süreçler kullanır: `fork`, bir pipe, `SIGKILL`.
 
 #### anonim `options(path)`
 Seçenekler: `chunk_size` 32 KiB, `segment_size` 512 KiB, `snapshot_after` 64 KiB. Küçük sayılar, compaction ve snapshot'ların sık olması içindir. (`snapshot_after`, deponun kendiliğinden snapshot yazdığı boyuttur; kesin kural motordadır.) Aynı fonksiyon `power_test.cpp` içinde de vardır.
@@ -230,6 +316,9 @@ Neden "önce niyet": depo yazmayı tamamlayabilir ve cevap satırı yazılmadan 
 Sonunda `answers > 100` (böylece test gerçek iş yapmış olur).
 Not: `kill -9` sayfa önbelleğini kaybettirmez; yani bu test süreç çökmesine karşı güvenliği kanıtlar, elektrik kesintisine karşı değil (o `power_test`'tir).
 
+#### `KURA_TEST(calls_in_the_air_survive_kill_9_during_snapshots)`
+30 tur `run_lanes`, 30 ile 430 ms sonra öldürülür. Her iki turdan biri fsync'siz çalışır; o kadar hızlıdır ki öldürme neredeyse her seferinde bir snapshot'ın ortasına denk gelir. Bu sırada bir thread pipe'ı okur, yoksa lane'ler onu doldururdu. Her öldürmeden sonra açılan depoda `LaneBook::check`.
+
 ### `Kura/tests/disk_full_test.cpp` — dolu bir disk, yer açılana kadar değişiklikleri tutar
 
 #### sabitler ve yardımcılar
@@ -248,6 +337,21 @@ Not: `kill -9` sayfa önbelleğini kaybettirmez; yani bu test süreç çökmesin
 7. Depo devam eder: `gone` `NotFound` olur, `kept` vardır, yeni bir put çalışır.
 8. Kapat ve yeniden aç: `gone` hâlâ yok, `kept` ve `after` var. Yani delete ve ondan sonra gelen her şey log'dadır.
 Yan etki: test sürecinin `RLIMIT_FSIZE` değerini değiştirir; başarısızlıkta sınır düşük kalabilir, ama süreç zaten durur (abort).
+
+#### `KURA_TEST(a_disk_that_stays_full_breaks_nothing)`
+`log_tries` 2 iken yeri olmayan bir silme iki saniye sonra `NoSpace` verir, yeni bir bucket ve bir snapshot da öyle. Sonra sınır kalkar ve aynı depo yeniden başlatılmadan değişiklik alır. Yeniden başlatmadan sonra silme yerindedir.
+
+#### `KURA_TEST(a_store_that_is_dropped_on_a_full_disk_writes_nothing_later)`
+Bir silmenin kaydı yeniden denenirken depo gider. Çağıran hatasını alır, başka bir depo klasörü hemen açar ve onda çalışır ve bir saniye sonra ilkinden loga hiçbir şey gelmemiştir.
+
+#### `KURA_TEST(new_objects_leave_room_for_the_rest)`
+`room_of_disk`, 1 MiB yedek alanı olan neredeyse dolu bir diski oynar: önce put'lar durur, sonra baytı olmayan nesneler ve yeni bucket'lar, silmeler asla.
+
+#### `KURA_TEST(compaction_works_with_the_room_there_is)`
+İçinde giderek daha çok canlı şey olan üç segment. Yer yokken yalnızca ölü olan gider, iki kopyalık yerle bir sonraki, hiçbir şey sığmayınca `NoSpace`.
+
+#### `KURA_TEST(a_segment_stays_until_the_log_let_go_of_it)`
+Bir silmenin kaydı yer beklerken bir compaction segment'ini boş bulur. Dosya, kayıt yazılana kadar kalmalıdır.
 
 ### `Kura/tests/power_test.cpp` — elektrik kesintisi ve başarısız fsync testleri (FUSE gerekir)
 
@@ -276,6 +380,9 @@ Amaç: tutuldu diye cevaplanmış hiçbir put, bir fsync başarısız olsa bile 
 
 #### `KURA_TEST(acknowledged_writes_survive_a_power_cut)`
 20 tur. Mount et (seed `round*31+5`), `child` fork et, 300 ms ile 1800 ms uyu, `SIGKILL`, `cut_power` (yalnızca sahte sayfa önbelleğinde yaşayan her şey, rastgele bir kısım dışında kaybolur). Satırları tıpkı crash testindeki gibi ayrıştır. Henüz `store` klasörü yoksa `answers` 0 olmalıdır. State klasöründen yeniden aç, aynı "beklenen ya da unsure" kontrolünü uygula. Crash testinden fark: eksik bir anahtar `BucketNotFound` da olabilir (kovanın kendisi, hiçbir cevaptan önce fsync edilmediyse kaybolabilir... (belirsiz: test yalnızca bu hataya izin verir; nedenini söylemez)). Liste yalnızca `list` başarılı olursa gezilir. Sonunda `answers > 50`.
+
+#### `KURA_TEST(calls_in_the_air_survive_a_power_cut_during_snapshots)`
+Sahte dosya sisteminde 20 tur `run_lanes`, sonra elektrik kesintisi ve `LaneBook::check`. Yerini çok erken alan bir snapshot'ı bulan test budur: örneğin küçük nesnelerin segment'leri diskte olmadan önce.
 
 ### `Kura/tests/powercut/powercut_fs.cpp` — unutan sahte dosya sistemi (FUSE programı)
 
@@ -417,6 +524,7 @@ Sınır durumları: boş olmayan bir klasör eski veriyi karıştırırdı (kull
 | `size_of(version)` | `version * 7919 % 150000` | crash testlerinde nesne boyutu |
 | crash turları | 25 (uyku 20-420 ms), `answers > 100` | crash_test |
 | power turları | 20 (uyku 300-1800 ms), `answers > 50` | power_test kesinti testi |
+| lane turları | 30 öldürme (30-430 ms), 20 elektrik kesintisi; her birinin 6 anahtarı olan 12 lane | crash_test, power_test |
 | başarısız fsync turları | 12, 4..63 arasında başarısız, uyku 800-1500 ms, 16 şerit | power_test fsync testi |
 | crash testlerinde anahtar uzayı | `k0..k39`, kova `crash` | |
 | `cut()` hayatta kalma şansı | bekleyen yazma 1/2; 4096 baytlık blok 3/4 | `powercut_fs` içinde |
@@ -436,7 +544,8 @@ Sınır durumları: boş olmayan bir klasör eski veriyi karıştırırdı (kull
 - `power_test` için fuse3 geliştirme dosyaları, `fusermount3`, `mountpoint` ve `/dev/fuse` kullanma izni gerekir. pkg-config ile fuse3 yoksa test sadece derlenmez; bu yüzden bir CI makinesi, en önemli dayanıklılık testini hiçbir uyarı olmadan atlayabilir.
 - `powercut_fs`, bir dizin girdisini yalnızca `fsyncdir` sonrasında durable olarak modeller. Bir dosyayı oluşturup ya da yeniden adlandırıp klasörü fsync etmeyi unutan Kura kodu burada başarısız olur, tmpfs üzerinde değil.
 - `a_segment_number_is_never_given_twice` ve `small_objects_survive_a_lost_segment`, motorun tasarım kurallarını kodlar (log segmentleri onarır; segment numaraları asla yeniden kullanılmaz). Bu kuralları değiştirmek onları bilerek bozar.
-- `store_test.cpp` ve `checksum_test.cpp`, `../src` içinden özel başlıkları include eder (`engine.hpp`, `checksum.hpp`); onları taşımak ya da yeniden adlandırmak testleri bozar.
+- `store_test.cpp`, `walk_test.cpp`, `record_test.cpp`, `disk_full_test.cpp` ve `checksum_test.cpp`, `../src` içinden özel başlıkları include eder (`engine.hpp`, `encoding.hpp`, `checksum.hpp`, `chunk.hpp`); onları taşımak ya da yeniden adlandırmak testleri bozar.
+- Motorun kancaları (`failing_syncs`, `room_of_disk`, `log_tries`, `before_step`) globaldir: birini ayarlayan test onu geri koyar.
 - `disk_full_test` bütün süreç için `RLIMIT_FSIZE` değerini düşürür; onu kendi ikilisinde tutun.
 - Benchmark herhangi bir hatada süreçten çıkar ve boş bir klasör bekler.
 
@@ -445,5 +554,5 @@ Sınır durumları: boş olmayan bir klasör eski veriyi karıştırırdı (kull
 1. Var olan bir ikiliye yeni bir test eklemek: `Kura/tests/store_test.cpp` dosyasını (ya da uygun olan dosyayı) açın, `KURA_TEST(my_new_rule) { TempFolder folder; Loop loop(kLoop); auto store = open_store(loop, small(folder.path())); ... }` yazın. Her callback'li çağrının etrafında `wait<...>()`, kontroller için `KURA_CHECK` kullanın. Otomatik kaydedilir ve çalışır; CMake değişikliği gerekmez.
 2. Yeni bir test ikilisi eklemek: `support.hpp` dosyasını include eden, `KURA_TEST` içeren `Kura/tests/my_test.cpp` oluşturun ve `Kura/tests/CMakeLists.txt` dosyasına `kura_add_test(my_test my_test.cpp)` ekleyin. `main`, `support.cpp` içinden gelir; bu yüzden kendi `main` fonksiyonunuzu yazmayın.
 3. Sahte diske yeni bir hata eklemek: `Kura/tests/powercut/powercut_fs.cpp` içine durum ekleyin (`fail_at` gibi), `main` içinde bir ortam değişkeni okuyun, ilgili FUSE fonksiyonunda uygulayın (`sync` fonksiyonunun `POWERCUT_FAIL_SYNC` için yaptığı gibi), sonra `power_test.cpp` içinde `mount` çağrısından önce env değişkenini ayarlayın ve sonra kaldırın, `a_failed_fsync_breaks_no_promise` testinin yaptığı gibi. Motor yeni bir FUSE işlemine ihtiyaç duyarsa, onu `main` içindeki `fuse_operations` tablosuna ekleyin.
-4. Crash testlerine yeni bir rastgele eylem eklemek: hem `crash_test.cpp` hem `power_test.cpp` içindeki `child` fonksiyonunu düzenleyin (bunlar kopyadır; eşit tutun), önce bir `I` satırı, sonra bir sonuç satırı yazın ve ebeveynin ayrıştırma döngüsüne yeni satır türlerini öğretin.
+4. Crash testlerine yeni bir rastgele eylem eklemek: onu `support.cpp` içindeki `Lane`'e ekleyin, iki lane testi de alır; önce bir `I` satırı, sonra bir sonuç satırı yazın. Çağrıları tek tek yapan testler için hem `crash_test.cpp` hem `power_test.cpp` içindeki `child` fonksiyonunu düzenleyin (bunlar kopyadır; eşit tutun). Bir snapshot'ın ya da compaction'ın yarı yolda rastlayabileceği bir eylem `walk_test.cpp` içindeki `Model`'e de girer.
 5. Benchmark aşaması eklemek: `Kura/benchmarks/store_bench.cpp` içinde adımı `on_threads` için bir lambda olarak yazın, sonra sonucunu `main` sonunda basın. `put_many` ve `read_many` fonksiyonlarını yeniden kullanın.
