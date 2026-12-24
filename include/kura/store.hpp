@@ -142,6 +142,10 @@ namespace kura
         uint32_t segments = 0;
         uint32_t uploads = 0;
         uint64_t sequence = 0;
+
+        // Whole records of the log that the open found behind a broken one, their changes aren't in the store. After a power cut they are writes
+        // nobody was told were kept; without one the disk lost something and a copy of the store is needed
+        uint64_t unread_records = 0;
     };
 
     // Takes the bytes of an object in pieces, nothing is visible until finish()
@@ -266,6 +270,7 @@ namespace kura
 
         // Rewrite segments that are mostly garbage, everything else keeps running meanwhile
         // One segment after the other, a segment whose copies don't fit on the disk is left alone and NoSpace comes when that leaves none
+        // A store that found unread records gives Corrupt until it is opened again, the bytes they point to may still be needed
         void compact(tsunagi::Loop &loop, double live_below, Callback<CompactResult> callback);
 
         // Replace the log with a snapshot, so the next start reads less, reads and writes go on meanwhile

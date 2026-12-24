@@ -286,6 +286,9 @@ Records that end too early, chunks that begin before their segment or overflow, 
 #### `changed_records_never_break_the_process`
 400 times one record of a real log gets other bytes. The store opens and can be read, compacted and snapshotted, or it says `Corrupt`. Run it with the sanitizers.
 
+#### `records_behind_a_broken_one_are_counted_and_kept`
+Six objects, then the log is damaged. Half a record and zeros at the end: nothing is unread and the store compacts. One flipped byte in the third object: the two before it are there, three records are unread and `compact` gives `Corrupt`. The store takes a new object; after a snapshot the log is there as `.log.broken`. The next open has the three objects, nothing unread, and compacts again.
+
 ### `Kura/tests/crash_test.cpp` — acknowledged writes survive `kill -9`
 
 Two tests. They use real processes: `fork`, a pipe, `SIGKILL`.

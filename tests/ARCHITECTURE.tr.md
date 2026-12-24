@@ -82,7 +82,7 @@ cut()          -> yalnızca durable'daki adlar; her bekleyen yazma 1/2, her 4096
 - Başarısız `KURA_CHECK`, `std::abort()` çağırır: program durur, sonraki testler çalışmaz, geçici klasör kalır.
 - Takılma bir hatadır: ayıklarken `KURA_WATCHDOG=n` (`alarm`) kullan; CTest 300 sn'de öldürür.
 - `power_test`, `fusermount3 -u` komutunu en fazla 200 kez dener ve mount için yaklaşık 4 sn bekler.
-- Testler Kura'nın toparlanma kurallarını denetler: yırtık log sonu atlanır, log kaybolan segmenti onarır, bozulan bir bayt `Error::Corrupt` verir, dolu disk değişikliği tutup yeniden dener, başarısız fsync `Error::Io` verir ve snapshot yazılmaz.
+- Testler Kura'nın toparlanma kurallarını denetler: yırtık log sonu atlanır, bozuk bir kaydın arkasındaki sağlam kayıtlar sayılır ve saklanır, log kaybolan segmenti onarır, bozulan bir bayt `Error::Corrupt` verir, dolu disk değişikliği tutup yeniden dener, başarısız fsync `Error::Io` verir ve snapshot yazılmaz.
 
 ## Güvenlik sınırları
 
@@ -97,7 +97,7 @@ Burada ağ ya da kullanıcı girdisi yok. Testler makineye güvenir: `/tmp` yazm
 
 ## Nasıl test edilir
 
-Bu modül zaten test takımının kendisidir. Dosyalar: `checksum_test.cpp` (CRC32C, SHA-256), `store_test.cpp` (kurallar, akış, aralıklar, upload'lar, yeniden başlatma, replica değişiklikleri, bozulma, compaction, thread'ler, fsync hatası, garip dosya adları), `walk_test.cpp` (snapshot ve compaction sırasındaki değişiklikler), `record_test.cpp` (hiçbir deponun yazmadığı kayıtlar), `crash_test.cpp` (`kill -9`), `disk_full_test.cpp` (`RLIMIT_FSIZE` ve yedek alan), `power_test.cpp` (elektrik kesintisi, başarısız fsync). Kendi başına test edilmez. `fuse3` yoksa `power_test` sessizce derlenmez; yani bir makine en önemli dayanıklılık testini atlayabilir.
+Bu modül zaten test takımının kendisidir. Dosyalar: `checksum_test.cpp` (CRC32C, SHA-256), `store_test.cpp` (kurallar, akış, aralıklar, upload'lar, yeniden başlatma, replica değişiklikleri, bozulma, compaction, thread'ler, fsync hatası, garip dosya adları), `walk_test.cpp` (snapshot ve compaction sırasındaki değişiklikler), `record_test.cpp` (hiçbir deponun yazmadığı kayıtlar, ortasından bozuk bir log), `crash_test.cpp` (`kill -9`), `disk_full_test.cpp` (`RLIMIT_FSIZE` ve yedek alan), `power_test.cpp` (elektrik kesintisi, başarısız fsync). Kendi başına test edilmez. `fuse3` yoksa `power_test` sessizce derlenmez; yani bir makine en önemli dayanıklılık testini atlayabilir.
 
 ## Nasıl eklenir ya da değiştirilir
 

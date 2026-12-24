@@ -118,6 +118,7 @@ namespace kura::detail
         tsunagi::fs::File file;
         uint64_t size = 0;
         uint64_t last_sequence = 0;
+        bool torn = false; // Whole records lie behind a broken one, the file is kept under another name
     };
 
     // A record on its way to the log; one that failed, like on a full disk, is written again at the same place
@@ -316,6 +317,7 @@ namespace kura::detail
         uint64_t object_bytes_ = 0;
         uint64_t sequence_ = 0;
         uint64_t snapshot_sequence_ = 0;
+        uint64_t unread_records_ = 0; // Behind a broken record of a log
 
         // Files
         std::map<uint32_t, std::shared_ptr<Segment>> segments_;

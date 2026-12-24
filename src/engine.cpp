@@ -59,6 +59,7 @@ constexpr std::size_t kSnapshotHeader = 32;          // Everything before the fi
 constexpr std::size_t kSnapshotPiece = 1024 * 1024;  // A snapshot goes to the disk in pieces of about this size
 constexpr std::size_t kRecordHeader = 8;  // Length and checksum
 constexpr std::size_t kRecordPrefix = 9;  // Type and sequence, the checksum covers them
+constexpr uint64_t kMostMissing = 1 << 20; // Changes a broken place of a log can hide, a number further away is no record
 constexpr std::size_t kMaxKeySize = 1024;
 constexpr std::size_t kMaxMetadataSize = 2048;
 constexpr uint32_t kMaxPartNumber = 10000;
@@ -91,6 +92,37 @@ namespace
     int64_t now_ms()
     {
         return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+
+    // Whole records in what is left of a log. A place that may be one has a length that fits, a type there is and a number that comes soon after
+    // the last one, only then its checksum is worth the reading
+    uint64_t records_behind(std::string_view bytes, uint64_t last)
+    {
+        uint64_t found = 0;
+        std::size_t position = 0;
+
+        while (bytes.size() - position >= kRecordHeader + kRecordPrefix)
+        {
+            Decoder in(bytes.substr(position, kRecordHeader + kRecordPrefix));
+            uint32_t length = in.u32();
+            uint32_t crc = in.u32();
+            uint8_t type = in.u8();
+            uint64_t sequence = in.u64();
+            bool fits = length >= kRecordPrefix && length <= bytes.size() - position - kRecordHeader && type >= static_cast<uint8_t>(RecordType::CreateBucket) &&
+                        type <= static_cast<uint8_t>(RecordType::PutInline) && sequence > last && sequence - last <= kMostMissing;
+
+            if (fits && kura::detail::crc32c(bytes.substr(position + kRecordHeader, length)) == crc)
+            {
+                found++;
+                last = sequence;
+                position += kRecordHeader + length;
+                continue;
+            }
+
+            position++;
+        }
+
+        return found;
     }
 
     std::string hex_name(uint64_t number, int digits, const char *suffix)
@@ -2305,6 +2337,7 @@ Stats Engine::stats() const
     stats.segments = static_cast<uint32_t>(segments_.size());
     stats.objects = object_count_;
     stats.bytes = object_bytes_;
+    stats.unread_records = unread_records_;
 
     for (const auto &[id, segment] : segments_)
     {
@@ -2444,6 +2477,21 @@ bool Engine::replay(std::string_view bytes, LogFile &log)
     }
 
     replaying_ = false;
+
+    // The end of a log is often half a record. Records that are whole behind it are another matter, they are counted and not read:
+    // one of them may build on the one that is broken
+    if (ok)
+    {
+        uint64_t unread = records_behind(bytes.substr(position), std::max(log.last_sequence, sequence_));
+
+        // The next change takes a snapshot, the log isn't read again after it
+        if (unread > 0)
+        {
+            log.torn = true;
+            unread_records_ += unread;
+            log_since_snapshot_ = std::max(log_since_snapshot_, options_.snapshot_after);
+        }
+    }
 
     return ok;
 }
@@ -2822,6 +2870,13 @@ namespace kura::detail
 
             for (const auto &log : old)
             {
+                // Whoever looks for what is missing finds the records there
+                if (log->torn)
+                {
+                    tsunagi::fs::rename(*loop, log->path, log->path + ".broken", [](tsunagi::fs::DoneResult) {});
+                    continue;
+                }
+
                 tsunagi::fs::remove(*loop, log->path, [](tsunagi::fs::DoneResult) {});
             }
 
@@ -2948,6 +3003,10 @@ namespace kura::detail
                 if (engine->compacting_ || engine->broken_)
                 {
                     refused = engine->compacting_ ? Error::Busy : Error::Io;
+                }
+                else if (engine->unread_records_ > 0)
+                {
+                    refused = Error::Corrupt;
                 }
                 else
                 {

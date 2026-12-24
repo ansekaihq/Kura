@@ -11,5 +11,6 @@
 - Writers take memory as their bytes come instead of a whole chunk at once, and a reader lets a chunk go as soon as its range needs no more of it.
 - `list` with a limit of 0 gives an empty page. One call of `list` or `changes` gives 10000 entries at most, and the changes kept for replicas take 32 MB of names at most.
 - Opening: a record that is whole but says nothing a store could have written stops the open with `Corrupt`, an object that doesn't fit its chunks gives `Corrupt` when it is read. Symlinks in the folders of the store are left alone. The logs are read one at a time, and what they hold counts toward the next snapshot: a store that starts often kept all of them.
+- Opening: a log that is broken in the middle no longer passes for one that just ends there. Whole records behind the broken place are counted in `stats().unread_records`, their log stays as `.log.broken` when a snapshot takes its place, and `compact` gives `Corrupt` until the next open, so nothing they point to is lost. After a power cut they are writes that were never acknowledged, without one the disk may be failing.
 - `stats` doesn't walk over the objects anymore.
 - Dropping a store ends a snapshot that is running, its callback doesn't come then. A change that waits for room on the disk fails.

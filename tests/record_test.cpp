@@ -289,3 +289,90 @@ KURA_TEST(changed_records_never_break_the_process)
     std::fprintf(stderr, "%d opened, %d refused\n", opened, refused);
     KURA_CHECK(opened > 50 && refused > 50);
 }
+
+KURA_TEST(records_behind_a_broken_one_are_counted_and_kept)
+{
+    auto fill = [](const std::string &path)
+    {
+        Loop loop(kLoop);
+        auto store = open_store(loop, quick(path));
+
+        KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "saves", done); }).has_value());
+
+        for (int index = 0; index < 6; index++)
+        {
+            put(loop, *store, "saves", "k" + std::to_string(index), pattern(300, static_cast<uint64_t>(index)));
+        }
+    };
+    auto compact = [](Loop &loop, Store &store)
+    { return wait<kura::CompactResult>(loop, [&](Callback<kura::CompactResult> done) { store.compact(loop, 0.9, done); }); };
+
+    // Half a record at the end is what a crash leaves, nothing is missing
+    {
+        TempFolder folder;
+        Loop loop(kLoop);
+
+        fill(folder.path());
+
+        std::string log = slurp(folder.path() + kFirstLog);
+
+        std::ofstream(folder.path() + kFirstLog, std::ios::binary | std::ios::trunc) << log.substr(0, log.size() - 5) << std::string(3000, '\0');
+
+        auto store = open(loop, folder.path());
+
+        KURA_CHECK(store.has_value() && (*store)->stats().unread_records == 0 && (*store)->stats().objects == 5);
+        KURA_CHECK(compact(loop, **store).has_value());
+    }
+
+    TempFolder folder;
+
+    fill(folder.path());
+
+    // One byte in the middle: the third object, behind the bucket and two others
+    {
+        std::string log = slurp(folder.path() + kFirstLog);
+        std::size_t position = 0;
+
+        for (int index = 0; index < 3; index++)
+        {
+            position += 8 + Decoder(std::string_view(log).substr(position, 4)).u32();
+        }
+
+        log[position + 30] = static_cast<char>(log[position + 30] ^ 1);
+        std::ofstream(folder.path() + kFirstLog, std::ios::binary | std::ios::trunc) << log;
+    }
+
+    {
+        Loop loop(kLoop);
+        auto store = open(loop, folder.path());
+
+        KURA_CHECK(store.has_value() && (*store)->stats().unread_records == 3 && (*store)->stats().objects == 2);
+        KURA_CHECK(*read(loop, **store, "saves", "k1") == pattern(300, 1));
+        KURA_CHECK(compact(loop, **store).error() == Error::Corrupt);
+
+        // It goes on with what it has, the records stay in a file of their own when a snapshot takes the place of the log
+        put(loop, **store, "saves", "later", pattern(300, 9));
+        (void)wait<void>(loop, [&](kura::DoneCallback done) { (*store)->snapshot(loop, done); });
+
+        for (int round = 0; round < 2000 && !std::filesystem::exists(folder.path() + kFirstLog + std::string(".broken")); round++)
+        {
+            tsunagi::Timer pause(loop);
+            bool rang = false;
+
+            pause.after(std::chrono::milliseconds(1), [&rang] { rang = true; });
+
+            while (!rang)
+            {
+                loop.wait();
+            }
+        }
+
+        KURA_CHECK(std::filesystem::exists(folder.path() + kFirstLog + std::string(".broken")) && !std::filesystem::exists(folder.path() + kFirstLog));
+    }
+
+    Loop loop(kLoop);
+    auto store = open(loop, folder.path());
+
+    KURA_CHECK(store.has_value() && (*store)->stats().unread_records == 0 && (*store)->stats().objects == 3);
+    KURA_CHECK(*read(loop, **store, "saves", "later") == pattern(300, 9) && compact(loop, **store).has_value());
+}

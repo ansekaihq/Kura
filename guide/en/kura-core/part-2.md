@@ -96,7 +96,7 @@ A segment file. Fields: `id`, `path`, `tsunagi::fs::File file`, `size` (bytes al
 Holds `shared_ptr<Engine>` and `shared_ptr<Segment>`. While a lease lives, compaction stays away from that segment. The destructor `~Lease` calls `Engine::release(segment)` which decrements `leases` under the lock. Created in `Engine::allocate`, stored by the writer (`WriterCore::leases`), cleared in `WriterCore::finish` when the commit answered.
 
 #### `struct LogFile`
-A log file: `first` (its number), `path`, `file`, `size` (bytes written or reserved), `last_sequence` (highest sequence inside). Once a snapshot covers `last_sequence`, the file is garbage.
+A log file: `first` (its number), `path`, `file`, `size` (bytes written or reserved), `last_sequence` (highest sequence inside), `torn` (whole records lie behind a broken one). Once a snapshot covers `last_sequence`, the file is garbage; a `torn` one is kept as `.log.broken`.
 
 #### `struct LogWrite`
 A log record on its way to disk. Holds the file (of the loop that writes right now), the record text, the `LogFile`, `file_offset`, `start`/`end` (place in the global `log_position_` counter), the loop of the caller, its `callback`, `answered`, `tries`, and a `unique_ptr<Timer>` of the loop of the keeper. A write that fails (for example a full disk) is retried at the same offset, see `Engine::logged`.
@@ -149,10 +149,10 @@ Private members:
 - `has_room`, `old_uploads`, `abort_uploads`: the reserve on the disk, and the uploads nobody goes on with.
 - `request_log_sync`, `run_data_sync`, `run_log_sync`, `finish_sync`: the group fsync machinery. A failed fsync sets `broken_` (after a failed fsync, a later one may say yes for pages the kernel dropped).
 - `open_segment`, `open_log`: create a new segment or log file (`exclusive`) and fsync the folder so the name survives a crash.
-- `decode_snapshot`, `replay`, `maybe_snapshot`, `start_snapshot`, `on_keeper`: snapshot and replay. `replay` stops at the first torn or bad-checksum record, and gives false for a whole one that no store wrote.
+- `decode_snapshot`, `replay`, `maybe_snapshot`, `start_snapshot`, `on_keeper`: snapshot and replay. `replay` stops at the first torn or bad-checksum record, counts the whole ones behind it, and gives false for a whole one that no store wrote.
 - `friend struct OpenTask; friend struct CompactTask; friend struct SnapshotTask;`
 
-Fields to know: `buckets_` (bucket to key to `Object`), `uploads_`, `changes_`, `changes_bytes_`, `object_count_`, `object_bytes_`, `sequence_` (last record number), `snapshot_sequence_`, `segments_`, `current_`, `opening_segment_`, `room_waiters_`, `next_segment_`, `logs_`, `log_`, `next_log_`, `dirty_logs_`, `log_position_`, `changes_floor_`, `compacting_`, `broken_`, `stalled_`, `log_retries_`, `replaying_`, `repairs_`, `log_since_snapshot_`, `snapshotting_`, `next_snapshot_`, three folder files `root_folder_`, `data_folder_`, `log_folder_` (kept open to fsync directory entries), `syncer_`, `keeper_`, `written_generation_`, `dirty_segments_`, `data_sync_`, `log_writes_` (writes in the air; the log is durable only up to the first gap), `log_written_`, `log_sync_`.
+Fields to know: `buckets_` (bucket to key to `Object`), `uploads_`, `changes_`, `changes_bytes_`, `object_count_`, `object_bytes_`, `sequence_` (last record number), `snapshot_sequence_`, `unread_records_` (behind a broken record of a log), `segments_`, `current_`, `opening_segment_`, `room_waiters_`, `next_segment_`, `logs_`, `log_`, `next_log_`, `dirty_logs_`, `log_position_`, `changes_floor_`, `compacting_`, `broken_`, `stalled_`, `log_retries_`, `replaying_`, `repairs_`, `log_since_snapshot_`, `snapshotting_`, `next_snapshot_`, three folder files `root_folder_`, `data_folder_`, `log_folder_` (kept open to fsync directory entries), `syncer_`, `keeper_`, `written_generation_`, `dirty_segments_`, `data_sync_`, `log_writes_` (writes in the air; the log is durable only up to the first gap), `log_written_`, `log_sync_`.
 
 #### `struct WriterCore : enable_shared_from_this`
 State behind an `ObjectWriter`. Fields: `engine`, `loop`, `dropped` (the user object was destroyed), `busy` (a call is running), `finished`, `bucket`, `key`, `options`, `upload` and `number` (set when this is a part), `file` (of the chunk that is on its way), `chunk` (the buffer being filled, header room first), `inline_chunk`, `chunks` (locations already written), `leases`, `hash` (`Sha256`), `size`, `generation`. Methods `write`, `finish`, `flush` (see `io.cpp`).
@@ -299,6 +299,7 @@ Forward.
 - Log write failure: tried again every second. After 60 tries the caller gets `NoSpace`; without room the tries go on and the store works again once there is some. A failure of another kind sets `broken_`, and every later commit gives `Error::Io` until reopen. A failed fsync also sets `broken_`.
 - `RecordType` numbers and the chunk magic are on-disk formats. Changing them breaks old stores.
 - Old log files are never written again; a torn tail stays and replay stops there every time. The next open still works because new records go to a new log.
+- After an open that found unread records the store works on, but doesn't compact until it is opened again. Look at `stats().unread_records` after the open and tell somebody. A `.log.broken` file stays until a person removes it.
 - Opening needs the segments opened BEFORE the snapshot and the logs are read (they count live bytes).
 - `Engine` starts two threads. The last owner can be a function on one of them, hence the detach case in `~Worker`.
 - A loop has to live until its callbacks came: the fsyncs and the snapshots answer it from the threads of the store.

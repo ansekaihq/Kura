@@ -85,7 +85,7 @@ The error values. Meanings:
 - `UploadNotFound`: unknown multipart upload id.
 - `InvalidPart`: part number 0 or above 10000, missing part, repeated part, an empty part list, or a part that was replaced while the upload was being completed.
 - `TooOld`: `changes()` was asked for history that was already dropped. A replica must copy everything again.
-- `Corrupt`: bytes on disk do not match their checksum, an object does not fit its chunks, or a segment is missing.
+- `Corrupt`: bytes on disk do not match their checksum, an object does not fit its chunks, or a segment is missing; also the answer of `compact` after an open that found unread records.
 - `Io`: a disk operation failed, or the store is broken.
 - `Finished`: the writer was already used up.
 - `Busy`: the last call of this writer/reader, or a compaction/snapshot, is still running.
@@ -136,7 +136,7 @@ One history step: `sequence`, `kind`, `bucket`, `key`. For bucket changes the ke
 `segments` removed and `freed_bytes`.
 
 #### `struct Stats`
-`buckets`, `objects`, `bytes` (what objects hold), `disk_bytes` (what segments take, compaction brings it closer to `bytes`), `segments`, `uploads`, `sequence`. For an admin panel.
+`buckets`, `objects`, `bytes` (what objects hold), `disk_bytes` (what segments take, compaction brings it closer to `bytes`), `segments`, `uploads`, `sequence`, `unread_records` (whole records the open found behind a broken place of a log; their changes aren't in the store). For an admin panel. After a power cut unread records are writes nobody was told were kept. Without one the disk lost something, and a copy of the store is needed.
 
 #### `class ObjectWriter`
 Takes the bytes of an object in pieces. Nothing is visible until `finish()`. It belongs to the loop it was made for, callbacks run on that loop, and only one call may run at a time (else `Error::Busy`). If dropped, it stops, no callback comes, and its bytes become garbage that compaction takes back.
@@ -171,7 +171,7 @@ The object store. Every function can be called from any thread, with the loop of
 - `complete_upload(loop, upload, parts, callback)`: join the parts in the given order, no byte is copied.
 - `abort_upload(loop, upload, callback)`: forget the upload and its parts.
 - `changes(after, limit)`: the changes after a sequence, for replicas. Default `limit` is 1000, one call gives 10000 at most: ask again after the last one until nothing comes.
-- `compact(loop, live_below, callback)`: rewrite segments that are mostly garbage, one after the other. `live_below` is a fraction, for example 0.5. A segment whose copies do not fit on the disk is left alone; if that leaves nothing to do the answer is `NoSpace`.
+- `compact(loop, live_below, callback)`: rewrite segments that are mostly garbage, one after the other. `live_below` is a fraction, for example 0.5. A segment whose copies do not fit on the disk is left alone; if that leaves nothing to do the answer is `NoSpace`. A store that found unread records answers `Corrupt` until it is opened again: the bytes they point to look like garbage and may still be needed.
 - `snapshot(loop, callback)`: replace the log with a snapshot. It runs on a thread of the store, reads and writes go on meanwhile.
 - `stats()`: numbers for a panel.
 
@@ -363,6 +363,9 @@ Returns `std::unexpected(error)`. A short way to write error returns.
 
 ##### `now_ms()`
 Unix time in milliseconds from `system_clock`. Used for `created_ms` of multipart objects.
+
+##### `records_behind(bytes, last)`
+Counts the whole records in what is left of a log behind the place where its replay stopped. It looks at every byte as a possible start. Only a place with a length that fits, a type there is and a sequence that comes soon after `last` (`kMostMissing`, about a million) gets its checksum computed; a match counts, and the search goes on behind it. Zeros and half a record give 0.
 
 ##### `hex_name(number, digits, suffix)`
 Formats a number as zero padded lowercase hex plus a suffix, with `snprintf`. Segment files use 8 digits and `.seg`. Log files use 16 digits and `.log`. Example: segment 26 is `0000001a.seg`.
@@ -575,7 +578,7 @@ Under the lock: numbers that are kept all the time (`object_count_`, `object_byt
 False if too short, if the CRC at the end does not match, if magic/version differ, or if an object or part has an impossible place. Restores `sequence_`, `snapshot_sequence_`, `changes_floor_` (at least `sequence_`, since the change list is not in the snapshot), `next_segment_` and all buckets, objects (counting chunks) and uploads. A bucket comes many times with a few objects each, its pieces add up. Returns true only if the decoder is `ok()` and `done()` (every byte consumed). When it returns false the open drops the engine.
 
 #### `Engine::replay(bytes, log)`
-Walks a log file in memory. Each record: needs at least header+prefix bytes, a sane length, and a matching CRC, else it stops (a torn tail). Records at or below the current `sequence_` are skipped (the snapshot already has them) but still raise `log.last_sequence`. Others go through `apply`, set `sequence_` and count toward the next snapshot, so a store that starts often doesn't keep every log. `replaying_` is true during the loop so `apply` collects repairs. False when `apply` refused a record: it was whole, but no store wrote it.
+Walks a log file in memory. Each record: needs at least header+prefix bytes, a sane length, and a matching CRC, else it stops (a torn tail). Records at or below the current `sequence_` are skipped (the snapshot already has them) but still raise `log.last_sequence`. Others go through `apply`, set `sequence_` and count toward the next snapshot, so a store that starts often doesn't keep every log. `replaying_` is true during the loop so `apply` collects repairs. False when `apply` refused a record: it was whole, but no store wrote it. Behind the place where it stopped it asks `records_behind`. Half a record at the end of a log is what a crash leaves and says nothing. Whole records behind a broken one are counted in `unread_records_` and not read, because one of them may build on the broken one; the log is marked `torn`, and the next change takes a snapshot, so this log isn't read again.
 
 #### `Engine::maybe_snapshot()`
 If no snapshot is running, the store is not closed, and `log_since_snapshot_ >= snapshot_after`, starts one without a callback. After one that failed it waits `kSnapshotRetryAfter`. Called after every successful log sync.
@@ -596,13 +599,13 @@ The file is not a picture of one moment: the walk takes the lock only for a few 
 - `end()`: notes how far the log and the segments were written, adds the uploads, the checksum and last the header with the count of the pieces (`crc32c_join` makes the checksum of both).
 - `wait()`: `sync_data` (small objects may only be safe in a log so far), then `request_log_sync`.
 - `replace()`: fsyncs the file, renames it to `snapshot` (atomic swap), fsyncs the root folder.
-- `drop_logs()`: deletes the logs that are not the current one and have `last_sequence <= covered`.
+- `drop_logs()`: deletes the logs that are not the current one and have `last_sequence <= covered`. A `torn` one is renamed to `.log.broken` in place of that: whoever looks for what is missing finds the records there. The store never reads or deletes such a file.
 - `write()` stops for `NoSpace` before the disk is full, `stopped()` ends the work when the store was closed.
 - `finish(result)`: clears `snapshotting_`. After a failure `snapshot.tmp` is removed and the next automatic snapshot waits a minute.
 
 #### `CompactTask` (struct, in `kura::detail`)
 The state of one compaction, it runs on the loop of the caller. It empties one segment after the other: each gives its room back before the next one needs some, and a failure leaves only itself behind. Holds the `candidates` (a segment, its `Move`s and the bytes of their copies), the `cursor` of the walk, the batch `first` to `last`, leases for the new copies, the last written generation and the `result`.
-- `start(live_below)`: under the lock `Busy` if one is running, `Io` if broken; else `choose` and set `compacting_`. Then `walk`.
+- `start(live_below)`: under the lock `Busy` if one is running, `Io` if broken, `Corrupt` if the open found unread records; else `choose` and set `compacting_`. Then `walk`.
 - `choose(live_below)`: the caller holds the lock. A segment is a candidate if it is not current, has no leases and no upload refs, and holds nothing alive or less than `size * live_below`. The emptiest come first.
 - `walk()`: finds the chunks in the candidates with `next_objects`, one step per turn of the loop (`next_tick`), so everything else on the loop goes on. Not needed when no candidate holds anything alive.
 - `next_candidate()`: skips segments whose copies don't fit on the disk (`has_room`).
@@ -638,6 +641,7 @@ Forgets the uploads that are older than `upload_lifetime` first, their parts hol
 | `kSnapshotPiece` | 1 MiB | A snapshot is written in pieces of about this size |
 | `kSnapshotRetryAfter` | 60 s | Pause after a snapshot that failed |
 | `kBatchMoves`, `kBatchBytes` | 1024, 32 MiB | Moves of one `Relocate` record |
+| `kMostMissing` | 1048576 | How far the sequence of a record behind a broken place may be from the last one |
 | `kRecordShare`, `kKeeperShare` | 2, 4 | A record of something new leaves half of the reserve free, snapshot and compaction a quarter |
 | `kBlockSize` | 16 KiB | Piece of a chunk above `kInlineLimit` with a checksum of its own |
 | `kMaxKeySize` | 1024 | Longest key in bytes |
@@ -658,7 +662,7 @@ Forgets the uploads that are older than `upload_lifetime` first, their parts hol
 | worker loop entries | 64 | Size of the loops of the store's own threads |
 | worker timer | 1 hour | No-op timer that keeps such a loop running |
 | upload id | 32 hex chars | From 16 random bytes |
-| files | `data/%08x.seg`, `log/%016x.log`, `snapshot`, `snapshot.tmp` | Layout of the store folder |
+| files | `data/%08x.seg`, `log/%016x.log`, `log/%016x.log.broken`, `snapshot`, `snapshot.tmp` | Layout of the store folder |
 
 ## Things that bite
 

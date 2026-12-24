@@ -82,7 +82,7 @@ cut()          -> only names in durable; each pending write survives 1/2; each 4
 - A failed `KURA_CHECK` calls `std::abort()`: the binary stops, later tests do not run, the temp folder stays.
 - A hang is a bug: set `KURA_WATCHDOG=n` (`alarm`) while debugging; CTest kills at 300 s.
 - `power_test` retries `fusermount3 -u` up to 200 times, and waits up to about 4 s for the mount.
-- The tests check Kura's recovery rules: torn log end skipped, log repairs lost segments, a flipped byte gives `Error::Corrupt`, a full disk holds a change and retries, a failed fsync gives `Error::Io` and no snapshot.
+- The tests check Kura's recovery rules: torn log end skipped, whole records behind a broken one counted and kept, log repairs lost segments, a flipped byte gives `Error::Corrupt`, a full disk holds a change and retries, a failed fsync gives `Error::Io` and no snapshot.
 
 ## Security boundaries
 
@@ -97,7 +97,7 @@ There is no network or user input here. The tests trust the machine: they need `
 
 ## How it is tested
 
-This module is the test suite. Files: `checksum_test.cpp` (CRC32C, SHA-256), `store_test.cpp` (rules, streaming, ranges, uploads, restart, replica changes, corruption, compaction, threads, fsync failure, odd file names), `walk_test.cpp` (changes during a snapshot and a compaction), `record_test.cpp` (records that no store wrote), `crash_test.cpp` (`kill -9`), `disk_full_test.cpp` (`RLIMIT_FSIZE` and the reserve), `power_test.cpp` (power cut, failed fsync). It is not tested by itself. Without `fuse3` the `power_test` is silently not built, so a machine can skip the most important durability test.
+This module is the test suite. Files: `checksum_test.cpp` (CRC32C, SHA-256), `store_test.cpp` (rules, streaming, ranges, uploads, restart, replica changes, corruption, compaction, threads, fsync failure, odd file names), `walk_test.cpp` (changes during a snapshot and a compaction), `record_test.cpp` (records that no store wrote, a log that is broken in the middle), `crash_test.cpp` (`kill -9`), `disk_full_test.cpp` (`RLIMIT_FSIZE` and the reserve), `power_test.cpp` (power cut, failed fsync). It is not tested by itself. Without `fuse3` the `power_test` is silently not built, so a machine can skip the most important durability test.
 
 ## How to add or change
 

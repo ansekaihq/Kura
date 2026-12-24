@@ -85,7 +85,7 @@ Hata değerleri. Anlamları:
 - `UploadNotFound`: bilinmeyen multipart upload id'si.
 - `InvalidPart`: parça numarası 0 ya da 10000'den büyük, eksik parça, tekrarlanan parça, boş parça listesi ya da upload tamamlanırken değiştirilen bir parça.
 - `TooOld`: `changes()` zaten atılmış bir geçmiş için çağrıldı. Replika her şeyi baştan kopyalamak zorundadır.
-- `Corrupt`: diskteki baytlar checksum'larıyla eşleşmiyor, bir nesne chunk'larına uymuyor ya da bir segment eksik.
+- `Corrupt`: diskteki baytlar checksum'larıyla eşleşmiyor, bir nesne chunk'larına uymuyor ya da bir segment eksik; okunmayan kayıt bulan bir açılıştan sonra `compact` da bunu verir.
 - `Io`: bir disk işlemi başarısız oldu ya da depo bozuldu (broken).
 - `Finished`: writer zaten tüketildi.
 - `Busy`: bu yazıcının/okuyucunun son çağrısı ya da bir compaction/snapshot hâlâ sürüyor.
@@ -136,7 +136,7 @@ Geçmişin tek bir adımı: `sequence`, `kind`, `bucket`, `key`. Bucket değişi
 Kaldırılan `segments` ve `freed_bytes`.
 
 #### `struct Stats`
-`buckets`, `objects`, `bytes` (nesnelerin tuttuğu), `disk_bytes` (segment'lerin kapladığı, compaction bunu `bytes`'a yaklaştırır), `segments`, `uploads`, `sequence`. Bir yönetim paneli için.
+`buckets`, `objects`, `bytes` (nesnelerin tuttuğu), `disk_bytes` (segment'lerin kapladığı, compaction bunu `bytes`'a yaklaştırır), `segments`, `uploads`, `sequence`, `unread_records` (açılışın bir logun bozuk bir yerinin arkasında bulduğu sağlam kayıtlar; değişiklikleri depoda yoktur). Bir yönetim paneli için. Elektrik kesintisinden sonra okunmayan kayıtlar, kimseye saklandığı söylenmemiş yazmalardır. Kesinti yoksa disk bir şey kaybetmiştir ve deponun bir kopyası gerekir.
 
 #### `class ObjectWriter`
 Bir nesnenin baytlarını parça parça alır. `finish()` çağrılana kadar hiçbir şey görünür olmaz. Oluşturulduğu loop'a aittir, callback'ler o loop üzerinde çalışır ve aynı anda yalnızca bir çağrı çalışabilir (aksi halde `Error::Busy`). Bırakılırsa (drop) durur, callback gelmez ve baytları, compaction'ın geri aldığı çöpe dönüşür.
@@ -171,7 +171,7 @@ Nesne deposu. Her fonksiyon, herhangi bir thread'den o thread'in loop'u ile ça�
 - `complete_upload(loop, upload, parts, callback)`: parçaları verilen sırayla birleştirir, hiçbir bayt kopyalanmaz.
 - `abort_upload(loop, upload, callback)`: upload'u ve parçalarını unutur.
 - `changes(after, limit)`: bir sıra numarasından sonraki değişiklikler, replikalar için. Varsayılan `limit` 1000'dir, bir çağrı en çok 10000 verir: hiçbir şey gelmeyene kadar sonuncudan sonrasını yeniden iste.
-- `compact(loop, live_below, callback)`: çoğunlukla çöp olan segment'leri birer birer yeniden yazar. `live_below` bir orandır, örneğin 0.5. Kopyaları diske sığmayan bir segment olduğu gibi kalır; bu yüzden yapılacak bir şey kalmazsa cevap `NoSpace` olur.
+- `compact(loop, live_below, callback)`: çoğunlukla çöp olan segment'leri birer birer yeniden yazar. `live_below` bir orandır, örneğin 0.5. Kopyaları diske sığmayan bir segment olduğu gibi kalır; bu yüzden yapılacak bir şey kalmazsa cevap `NoSpace` olur. Okunmayan kayıt bulan bir depo, yeniden açılana kadar `Corrupt` cevaplar: onların gösterdiği baytlar çöp gibi görünür ama hâlâ gerekebilir.
 - `snapshot(loop, callback)`: logun yerine bir snapshot koyar. Deponun kendi thread'inde çalışır, bu sırada okuma ve yazma sürer.
 - `stats()`: bir panel için sayılar.
 
@@ -363,6 +363,9 @@ Formatlar (`kSnapshotMagic`, `kSnapshotVersion`, `kSnapshotHeader`, `kRecordHead
 
 ##### `now_ms()`
 `system_clock`'tan milisaniye cinsinden unix zamanı. Multipart nesnelerin `created_ms` değeri için kullanılır.
+
+##### `records_behind(bytes, last)`
+Bir logun, replay'inin durduğu yerin arkasında kalanındaki sağlam kayıtları sayar. Her bayta olası bir başlangıç diye bakar. Yalnızca uyan bir uzunluğu, var olan bir türü ve `last`'tan az sonra gelen bir sıra numarası (`kMostMissing`, yaklaşık bir milyon) olan bir yerin checksum'ı hesaplanır; tutan sayılır ve arama onun arkasından devam eder. Sıfırlar ve yarım bir kayıt 0 verir.
 
 ##### `hex_name(number, digits, suffix)`
 Bir sayıyı, sıfırla doldurulmuş küçük harfli hex ve bir sonek olarak `snprintf` ile biçimlendirir. Segment dosyaları 8 hane ve `.seg` kullanır. Log dosyaları 16 hane ve `.log` kullanır. Örnek: 26 numaralı segment `0000001a.seg` olur.
@@ -575,7 +578,7 @@ Kilit altında: sürekli tutulan sayılar (`object_count_`, `object_bytes_`), ma
 Çok kısaysa, sondaki CRC eşleşmiyorsa, magic/sürüm farklıysa ya da bir nesne veya parçanın olanaksız bir yeri varsa false. `sequence_`, `snapshot_sequence_`, `changes_floor_` (en az `sequence_`, çünkü değişiklik listesi snapshot'ta değildir), `next_segment_` ve bütün bucket'ları, nesneleri (chunk'ları sayarak) ve upload'ları geri yükler. Bir bucket her seferinde birkaç nesneyle birçok kez gelir, parçaları toplanır. Yalnızca decoder `ok()` ve `done()` ise (her bayt tüketildi) true döner. False dönünce açma motoru bırakır.
 
 #### `Engine::replay(bytes, log)`
-Bellekteki bir log dosyasının üzerinden geçer. Her kayıt: en az başlık+önek baytı, akla yatkın bir uzunluk ve eşleşen bir CRC ister, yoksa durur (yırtık bir kuyruk). Geçerli `sequence_`'e eşit ya da ondan küçük kayıtlar atlanır (snapshot onları zaten içerir) ama yine de `log.last_sequence`'i yükseltir. Diğerleri `apply`'dan geçer, `sequence_`'i ayarlar ve sonraki snapshot'a sayılır; böylece sık başlayan bir depo her logu tutmaz. `apply` onarımları toplasın diye döngü boyunca `replaying_` true'dur. `apply` bir kaydı reddettiyse false: kayıt sağlamdı ama onu hiçbir depo yazmadı.
+Bellekteki bir log dosyasının üzerinden geçer. Her kayıt: en az başlık+önek baytı, akla yatkın bir uzunluk ve eşleşen bir CRC ister, yoksa durur (yırtık bir kuyruk). Geçerli `sequence_`'e eşit ya da ondan küçük kayıtlar atlanır (snapshot onları zaten içerir) ama yine de `log.last_sequence`'i yükseltir. Diğerleri `apply`'dan geçer, `sequence_`'i ayarlar ve sonraki snapshot'a sayılır; böylece sık başlayan bir depo her logu tutmaz. `apply` onarımları toplasın diye döngü boyunca `replaying_` true'dur. `apply` bir kaydı reddettiyse false: kayıt sağlamdı ama onu hiçbir depo yazmadı. Durduğu yerin arkası için `records_behind`'a sorar. Bir logun sonundaki yarım kayıt, bir çökmenin bıraktığı şeydir ve bir şey söylemez. Bozuk bir kaydın arkasındaki sağlam kayıtlar `unread_records_` içinde sayılır ve okunmaz, çünkü biri bozuk olanın üzerine kurulu olabilir; log `torn` diye işaretlenir ve sonraki değişiklik bir snapshot alır, böylece bu log bir daha okunmaz.
 
 #### `Engine::maybe_snapshot()`
 Süren bir snapshot yoksa, depo kapanmadıysa ve `log_since_snapshot_ >= snapshot_after` ise callback'siz bir tane başlatır. Başarısız olandan sonra `kSnapshotRetryAfter` bekler. Her başarılı log sync'inden sonra çağrılır.
@@ -596,13 +599,13 @@ Dosya tek bir anın resmi değildir: gezinti kilidi her seferinde yalnızca birk
 - `end()`: logun ve segment'lerin nereye kadar yazıldığını not eder, upload'ları, checksum'ı ve en son parça sayısını taşıyan başlığı ekler (ikisinin checksum'ını `crc32c_join` yapar).
 - `wait()`: `sync_data` (küçük nesneler şimdiye kadar yalnızca bir logda güvende olabilir), sonra `request_log_sync`.
 - `replace()`: dosyayı fsync eder, `snapshot` adına taşır (atomik değişim), kök klasörü fsync eder.
-- `drop_logs()`: geçerli olmayan ve `last_sequence <= covered` olan logları siler.
+- `drop_logs()`: geçerli olmayan ve `last_sequence <= covered` olan logları siler. `torn` olan bunun yerine `.log.broken` adını alır: eksik olanı arayan kayıtları orada bulur. Depo böyle bir dosyayı asla okumaz ve silmez.
 - `write()` disk dolmadan `NoSpace` ile durur, `stopped()` depo kapandığında işi bitirir.
 - `finish(result)`: `snapshotting_`'i temizler. Bir hatadan sonra `snapshot.tmp` silinir ve sonraki otomatik snapshot bir dakika bekler.
 
 #### `CompactTask` (struct, `kura::detail` içinde)
 Tek bir compaction'ın durumu, çağıranın loop'unda çalışır. Segment'leri birer birer boşaltır: her biri, sonraki yere ihtiyaç duymadan önce kendi yerini geri verir ve bir hata yalnızca kendini geride bırakır. `candidates`'ı (bir segment, `Move`'ları ve kopyalarının baytları), gezintinin `cursor`'ını, `first`'ten `last`'a kadar olan partiyi, yeni kopyaların lease'lerini, son yazılan generation'ı ve `result`'ı tutar.
-- `start(live_below)`: kilit altında biri sürüyorsa `Busy`, depo bozuksa `Io`; aksi halde `choose` ve `compacting_`. Sonra `walk`.
+- `start(live_below)`: kilit altında biri sürüyorsa `Busy`, depo bozuksa `Io`, açılış okunmayan kayıt bulduysa `Corrupt`; aksi halde `choose` ve `compacting_`. Sonra `walk`.
 - `choose(live_below)`: kilidi çağıran tutar. Geçerli olmayan, lease'i ve upload ref'i olmayan ve canlı hiçbir şey tutmayan ya da `size * live_below`'dan azını tutan bir segment adaydır. En boş olanlar önce gelir.
 - `walk()`: adaylardaki chunk'ları `next_objects` ile bulur, loop'un her dönüşünde bir adım (`next_tick`); böylece loop'taki diğer her şey sürer. Hiçbir aday canlı bir şey tutmuyorsa gerekmez.
 - `next_candidate()`: kopyaları diske sığmayan segment'leri atlar (`has_room`).
@@ -638,6 +641,7 @@ Kaldırılmış bir segment'i zaten tutan bir okuyucu okumaya devam eder, çünk
 | `kSnapshotPiece` | 1 MiB | Snapshot yaklaşık bu boyda parçalarla yazılır |
 | `kSnapshotRetryAfter` | 60 sn | Başarısız bir snapshot'tan sonraki bekleme |
 | `kBatchMoves`, `kBatchBytes` | 1024, 32 MiB | Tek bir `Relocate` kaydındaki taşımalar |
+| `kMostMissing` | 1048576 | Bozuk bir yerin arkasındaki bir kaydın sıra numarasının sonuncudan ne kadar uzak olabileceği |
 | `kRecordShare`, `kKeeperShare` | 2, 4 | Yeni bir şeyin kaydı yedek alanın yarısını, snapshot ve compaction dörtte birini boş bırakır |
 | `kBlockSize` | 16 KiB | `kInlineLimit`'in üstündeki bir chunk'ın kendi checksum'ı olan parçası |
 | `kMaxKeySize` | 1024 | Bayt cinsinden en uzun key |
@@ -658,7 +662,7 @@ Kaldırılmış bir segment'i zaten tutan bir okuyucu okumaya devam eder, çünk
 | worker loop girdileri | 64 | Deponun kendi thread'lerinin loop boyutu |
 | worker timer'ı | 1 saat | Böyle bir loop'u çalışır tutan no-op timer |
 | upload id | 32 hex karakter | 16 rastgele bayttan |
-| dosyalar | `data/%08x.seg`, `log/%016x.log`, `snapshot`, `snapshot.tmp` | Depo klasörünün düzeni |
+| dosyalar | `data/%08x.seg`, `log/%016x.log`, `log/%016x.log.broken`, `snapshot`, `snapshot.tmp` | Depo klasörünün düzeni |
 
 ## Dikkat edilecek tuzaklar
 

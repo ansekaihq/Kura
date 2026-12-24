@@ -286,6 +286,9 @@ Chunk'ların toplamı olmayan bir boyut, segment'inin sonunun arkasında ya da o
 #### `changed_records_never_break_the_process`
 Gerçek bir logun tek bir kaydı 400 kez başka baytlar alır. Depo ya açılır, okunabilir, compact ve snapshot edilebilir ya da `Corrupt` der. Sanitizer'larla çalıştır.
 
+#### `records_behind_a_broken_one_are_counted_and_kept`
+Altı nesne, sonra log zarar görür. Sonda yarım bir kayıt ve sıfırlar: okunmayan bir şey yoktur ve depo compact eder. Üçüncü nesnede değişen tek bir bayt: ondan önceki ikisi yerindedir, üç kayıt okunmamıştır ve `compact` `Corrupt` verir. Depo yeni bir nesne alır; bir snapshot'tan sonra log `.log.broken` diye durur. Sonraki açılışta üç nesne vardır, okunmayan yoktur ve depo yeniden compact eder.
+
 ### `Kura/tests/crash_test.cpp` — cevabı verilmiş yazmalar `kill -9` sonrası da kalır
 
 İki test. Gerçek süreçler kullanır: `fork`, bir pipe, `SIGKILL`.

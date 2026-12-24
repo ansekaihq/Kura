@@ -68,6 +68,8 @@ Objects are written to segments, and a log records each change. The log turns in
 
 `compact` rewrites segments that are mostly garbage one after the other, everything else keeps running meanwhile. New objects stop with `NoSpace` while the disk still has `keep_free` left: deletes, the log and `compact` need that to give room back. `stats` gives the buckets, the objects, the bytes they hold and the bytes the segments take.
 
+A log that is broken in the middle doesn't stop the open: the store goes on with everything before the broken place. Whole records behind it aren't read, `stats` counts them in `unread_records`, their log stays as `.log.broken`, and `compact` gives `Corrupt` until the next open, so the bytes they point to stay. After a power cut those are writes that were never acknowledged. Without one look at the disk and at your copy of the store.
+
 ### Following a store
 
 Each change has a sequence number that only grows. `changes(after)` gives the changes after a number, so a replica replays them in order and fetches the bytes of a put with `get`. A store keeps `kept_changes` of them, a replica that falls further behind gets `TooOld` and copies everything again.
@@ -109,7 +111,7 @@ ctest --test-dir build --output-on-failure
 | --- | --- |
 | `store_test` | Every call of the store, ranges, uploads in parts and their limits, listing, restarts, compaction, the changes for a replica, a flipped byte, a torn log and a failed fsync |
 | `walk_test` | A store that changes in the middle of a snapshot and of a compaction, and one that is dropped there |
-| `record_test` | Logs with records that no store wrote: the store opens without harm or says that it is corrupt |
+| `record_test` | Logs with records that no store wrote: the store opens without harm or says that it is corrupt. A log that is broken in the middle: what lies behind is counted and kept |
 | `checksum_test` | The checksums against known values |
 | `crash_test` | A process killed while it writes, deletes, uploads in parts, compacts and snapshots opens again with every write it acknowledged |
 | `disk_full_test` | A record that finds no room on the disk waits, the store answers meanwhile and writes it once there is room; new objects stop before the disk is full, and compaction works with the room there is |
