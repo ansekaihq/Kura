@@ -143,8 +143,9 @@ namespace kura
         uint32_t uploads = 0;
         uint64_t sequence = 0;
 
-        // Whole records of the log that the open found behind a broken one, their changes aren't in the store. After a power cut they are writes
-        // nobody was told were kept; without one the disk lost something and a copy of the store is needed
+        // Records of the log that the open couldn't read: whole ones behind a broken one, and ones that are missing between two logs. Their changes
+        // aren't in the store. After a power cut they are writes nobody was told were kept; without one the disk lost something and a copy of the
+        // store is needed
         uint64_t unread_records = 0;
     };
 

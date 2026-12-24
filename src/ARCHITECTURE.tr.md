@@ -110,7 +110,7 @@ Multipart: `begin_upload` (BeginUpload) -> `put_part` yazıcıları (PutPart) ->
 
 ## Nasıl bozulur ve nasıl toparlanır
 
-- Çökme ya da elektrik kesintisi: `Engine::open` snapshot'ı okur, logları sırayla oynatır ve ilk yırtık kayıtta (kötü uzunluk ya da CRC) durur. Yırtık kuyruk kalır; yeni kayıtlar yeni bir loga gider.
+- Çökme ya da elektrik kesintisi: `Engine::open` snapshot'ı okur, logları sırayla oynatır ve ilk yırtık kayıtta (kötü uzunluk ya da CRC) durur. Yırtık kuyruk kalır; yeni kayıtlar yeni bir loga gider. Kayıtların numaraları bir logdan sonrakine boşluksuz gider, bu yüzden bir logun sonunda eksik olan kayıtlar sonraki logda fark edilir (`Engine::count_hole`) ve `unread_records` içinde sayılır.
 - Inline chunk'lar: oynatma `Repair` kayıtlarını toplar ve `OpenTask::repair` bunları geri yazar, çünkü segment onları kaybetmiş olabilir.
 - Log yazma hatası (örneğin dolu disk): aynı kayıt aynı offset'te birer saniye arayla (`kLogRetryEvery`) yeniden denenir. Bu sırada yeni commit'ler reddedilir (`stalled_`, `Error::Io`). `log_tries` (60) denemeden sonra çağıran ve kaydın arkasındaki herkes `Error::NoSpace` alır. Yer yoksa denemeler sürer ve yer açılınca depo yeniden değişiklik alır. Başka türden bir hata o zaman `broken_` yapar.
 - Disk dolmadan önce: yeni nesneler, `keep_free` hâlâ boşken `Error::NoSpace` ile durur. Yeni şeylerin kayıtları bunun yarısını, snapshot ve compaction dörtte üçünü, silmeler tamamını kullanabilir.
@@ -147,7 +147,7 @@ Testler `tests/` içindedir ve [tests/ARCHITECTURE.tr.md](../tests/ARCHITECTURE.
 - `tests/checksum_test.cpp`: `crc32c` ve `Sha256`, standart değerlere karşı.
 - `tests/store_test.cpp`: API (bucket'lar, nesneler, akış, aralıklar, upload'lar ve sınırları, listeleme, yeniden başlatma, changes, bozulma, yırtık log, compaction, düşürülen yazıcılar, çok loop, duran loop'lar, kayıp segment, segment numaraları, başarısız fsync, yabancı dosyalar ve symlink'ler).
 - `tests/walk_test.cpp`: adımları arasında depo değişirken snapshot ve compaction, ortasından alınan çökme kopyaları, snapshot sırasında bırakılan bir depo.
-- `tests/record_test.cpp`: hiçbir deponun yazmadığı kayıtları olan loglar ve rastgele değiştirilmiş kayıtlar.
+- `tests/record_test.cpp`: hiçbir deponun yazmadığı kayıtları olan loglar, rastgele değiştirilmiş kayıtlar, bozuk bir kaydın arkasındakiler ve iki log arasında eksik olanlar.
 - `tests/crash_test.cpp`: `kill -9`, tek tek çağrılarla ve snapshot'lar sırasında havada birçok çağrıyla.
 - `tests/disk_full_test.cpp`: bir süre ve uzun süre dolu kalan bir disk, yedek alan, az yerle compaction, logu bekleyen bir segment.
 - `tests/power_test.cpp`: FUSE dosya sistemiyle elektrik kesintileri ve başarısız fsync.

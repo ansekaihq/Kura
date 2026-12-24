@@ -2463,6 +2463,8 @@ bool Engine::replay(std::string_view bytes, LogFile &log)
         // A snapshot already holds what came before it
         if (sequence > sequence_)
         {
+            count_hole(sequence);
+
             std::size_t repairs = repairs_.size();
 
             ok = apply(type, sequence, body.substr(kRecordPrefix));
@@ -2489,11 +2491,38 @@ bool Engine::replay(std::string_view bytes, LogFile &log)
         {
             log.torn = true;
             unread_records_ += unread;
+            unread_before_ = unread;
             log_since_snapshot_ = std::max(log_since_snapshot_, options_.snapshot_after);
         }
     }
 
     return ok;
+}
+
+/**
+ * Every record has the number after the one before it, also from one log to the next. The disk lost the ones that are missing: the last records
+ * of a log can break without anything whole behind them, and then only the number of the next log tells
+ */
+void Engine::count_hole(uint64_t sequence)
+{
+    uint64_t missing = sequence - sequence_ - 1;
+    uint64_t told = std::exchange(unread_before_, 0); // Whole ones behind the broken place were counted there
+
+    if (missing <= told)
+    {
+        return;
+    }
+
+    unread_records_ += missing - told;
+    log_since_snapshot_ = std::max(log_since_snapshot_, options_.snapshot_after);
+
+    // A start that wrote nothing leaves an empty log between the two
+    auto before = std::ranges::find_if(logs_.rbegin(), logs_.rend(), [](const auto &log) { return log->last_sequence > 0; });
+
+    if (before != logs_.rend())
+    {
+        (*before)->torn = true;
+    }
 }
 
 /**

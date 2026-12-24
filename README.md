@@ -68,7 +68,7 @@ Objects are written to segments, and a log records each change. The log turns in
 
 `compact` rewrites segments that are mostly garbage one after the other, everything else keeps running meanwhile. New objects stop with `NoSpace` while the disk still has `keep_free` left: deletes, the log and `compact` need that to give room back. `stats` gives the buckets, the objects, the bytes they hold and the bytes the segments take.
 
-A log that is broken in the middle doesn't stop the open: the store goes on with everything before the broken place. Whole records behind it aren't read, `stats` counts them in `unread_records`, their log stays as `.log.broken`, and `compact` gives `Corrupt` until the next open, so the bytes they point to stay. After a power cut those are writes that were never acknowledged. Without one look at the disk and at your copy of the store.
+A log that is broken in the middle doesn't stop the open: the store goes on with everything before the broken place. Whole records behind it aren't read, and the records of a log have numbers without a gap, also from one log to the next, so the store knows when the last ones of a log are missing. `stats` counts both in `unread_records`, their log stays as `.log.broken`, and `compact` gives `Corrupt` until the next open, so the bytes they point to stay. After a power cut those are writes that were never acknowledged. Without one look at the disk and at your copy of the store.
 
 ### Following a store
 

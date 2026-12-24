@@ -289,6 +289,9 @@ Records that end too early, chunks that begin before their segment or overflow, 
 #### `records_behind_a_broken_one_are_counted_and_kept`
 Six objects, then the log is damaged. Half a record and zeros at the end: nothing is unread and the store compacts. One flipped byte in the third object: the two before it are there, three records are unread and `compact` gives `Corrupt`. The store takes a new object; after a snapshot the log is there as `.log.broken`. The next open has the three objects, nothing unread, and compacts again.
 
+#### `a_record_missing_between_two_logs_is_counted`
+Three logs with records and an empty one behind the first, and the last record of the first one is broken: nothing whole comes behind it in its file. The open has six of the seven objects, one record is unread and `compact` gives `Corrupt`. After a snapshot the next open has nothing unread, and the first log is there as `.log.broken`.
+
 ### `Kura/tests/crash_test.cpp` — acknowledged writes survive `kill -9`
 
 Two tests. They use real processes: `fork`, a pipe, `SIGKILL`.

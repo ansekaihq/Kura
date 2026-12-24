@@ -289,6 +289,9 @@ Gerçek bir logun tek bir kaydı 400 kez başka baytlar alır. Depo ya açılır
 #### `records_behind_a_broken_one_are_counted_and_kept`
 Altı nesne, sonra log zarar görür. Sonda yarım bir kayıt ve sıfırlar: okunmayan bir şey yoktur ve depo compact eder. Üçüncü nesnede değişen tek bir bayt: ondan önceki ikisi yerindedir, üç kayıt okunmamıştır ve `compact` `Corrupt` verir. Depo yeni bir nesne alır; bir snapshot'tan sonra log `.log.broken` diye durur. Sonraki açılışta üç nesne vardır, okunmayan yoktur ve depo yeniden compact eder.
 
+#### `a_record_missing_between_two_logs_is_counted`
+Kayıtlı üç log ve ilkinin arkasında boş bir tane, ve ilkinin son kaydı bozuktur: dosyasında arkasından sağlam bir şey gelmez. Açılışta yedi nesnenin altısı vardır, bir kayıt okunmamıştır ve `compact` `Corrupt` verir. Bir snapshot'tan sonra sonraki açılışta okunmayan yoktur ve ilk log `.log.broken` diye durur.
+
 ### `Kura/tests/crash_test.cpp` — cevabı verilmiş yazmalar `kill -9` sonrası da kalır
 
 İki test. Gerçek süreçler kullanır: `fork`, bir pipe, `SIGKILL`.

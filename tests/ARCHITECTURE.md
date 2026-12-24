@@ -82,7 +82,7 @@ cut()          -> only names in durable; each pending write survives 1/2; each 4
 - A failed `KURA_CHECK` calls `std::abort()`: the binary stops, later tests do not run, the temp folder stays.
 - A hang is a bug: set `KURA_WATCHDOG=n` (`alarm`) while debugging; CTest kills at 300 s.
 - `power_test` retries `fusermount3 -u` up to 200 times, and waits up to about 4 s for the mount.
-- The tests check Kura's recovery rules: torn log end skipped, whole records behind a broken one counted and kept, log repairs lost segments, a flipped byte gives `Error::Corrupt`, a full disk holds a change and retries, a failed fsync gives `Error::Io` and no snapshot.
+- The tests check Kura's recovery rules: torn log end skipped, whole records behind a broken one counted and kept, records missing between two logs counted, log repairs lost segments, a flipped byte gives `Error::Corrupt`, a full disk holds a change and retries, a failed fsync gives `Error::Io` and no snapshot.
 
 ## Security boundaries
 

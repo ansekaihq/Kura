@@ -295,6 +295,9 @@ namespace kura::detail
         void open_log(tsunagi::Loop &loop, std::function<void(bool)> done);
         bool decode_snapshot(std::string_view bytes);
         bool replay(std::string_view bytes, LogFile &log);
+
+        // Count the records between the last one and this one, the caller holds the lock
+        void count_hole(uint64_t sequence);
         void maybe_snapshot();
         void start_snapshot(DoneCallback callback);
 
@@ -317,7 +320,8 @@ namespace kura::detail
         uint64_t object_bytes_ = 0;
         uint64_t sequence_ = 0;
         uint64_t snapshot_sequence_ = 0;
-        uint64_t unread_records_ = 0; // Behind a broken record of a log
+        uint64_t unread_records_ = 0; // Behind a broken record of a log, or missing between two logs
+        uint64_t unread_before_ = 0;  // Of them, those the log before told
 
         // Files
         std::map<uint32_t, std::shared_ptr<Segment>> segments_;

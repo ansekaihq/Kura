@@ -290,6 +290,57 @@ KURA_TEST(changed_records_never_break_the_process)
     KURA_CHECK(opened > 50 && refused > 50);
 }
 
+// The last record of a log that isn't the last log: nothing whole comes behind it in its file, the next log starts with a number too high
+KURA_TEST(a_record_missing_between_two_logs_is_counted)
+{
+    TempFolder folder;
+
+    auto session = [&folder](int from, int to)
+    {
+        Loop loop(kLoop);
+        auto store = open_store(loop, quick(folder.path()));
+
+        KURA_CHECK(store->stats().unread_records == 0);
+
+        if (from == 0)
+        {
+            KURA_CHECK(wait<void>(loop, [&](kura::DoneCallback done) { store->create_bucket(loop, "saves", done); }).has_value());
+        }
+
+        for (int index = from; index < to; index++)
+        {
+            put(loop, *store, "saves", "k" + std::to_string(index), pattern(300, static_cast<uint64_t>(index)));
+        }
+    };
+
+    session(0, 4);
+    session(4, 4); // Leaves an empty log
+    session(4, 6);
+    session(6, 7);
+
+    std::string log = slurp(folder.path() + kFirstLog);
+
+    log[log.size() - 20] = static_cast<char>(log[log.size() - 20] ^ 1);
+    std::ofstream(folder.path() + kFirstLog, std::ios::binary | std::ios::trunc) << log;
+
+    {
+        Loop loop(kLoop);
+        auto store = open(loop, folder.path());
+
+        KURA_CHECK(store.has_value() && (*store)->stats().unread_records == 1 && (*store)->stats().objects == 6);
+        KURA_CHECK(*read(loop, **store, "saves", "k6") == pattern(300, 6));
+        KURA_CHECK(wait<kura::CompactResult>(loop, [&](Callback<kura::CompactResult> done) { (*store)->compact(loop, 0.9, done); }).error() == Error::Corrupt);
+        (void)wait<void>(loop, [&](kura::DoneCallback done) { (*store)->snapshot(loop, done); });
+    }
+
+    // The snapshot takes the place of the logs, the store is whole again without the one that is lost
+    Loop loop(kLoop);
+    auto store = open(loop, folder.path());
+
+    KURA_CHECK(store.has_value() && (*store)->stats().unread_records == 0 && (*store)->stats().objects == 6);
+    KURA_CHECK(std::filesystem::exists(folder.path() + kFirstLog + std::string(".broken")));
+}
+
 KURA_TEST(records_behind_a_broken_one_are_counted_and_kept)
 {
     auto fill = [](const std::string &path)

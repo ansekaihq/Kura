@@ -82,7 +82,7 @@ cut()          -> yalnızca durable'daki adlar; her bekleyen yazma 1/2, her 4096
 - Başarısız `KURA_CHECK`, `std::abort()` çağırır: program durur, sonraki testler çalışmaz, geçici klasör kalır.
 - Takılma bir hatadır: ayıklarken `KURA_WATCHDOG=n` (`alarm`) kullan; CTest 300 sn'de öldürür.
 - `power_test`, `fusermount3 -u` komutunu en fazla 200 kez dener ve mount için yaklaşık 4 sn bekler.
-- Testler Kura'nın toparlanma kurallarını denetler: yırtık log sonu atlanır, bozuk bir kaydın arkasındaki sağlam kayıtlar sayılır ve saklanır, log kaybolan segmenti onarır, bozulan bir bayt `Error::Corrupt` verir, dolu disk değişikliği tutup yeniden dener, başarısız fsync `Error::Io` verir ve snapshot yazılmaz.
+- Testler Kura'nın toparlanma kurallarını denetler: yırtık log sonu atlanır, bozuk bir kaydın arkasındaki sağlam kayıtlar sayılır ve saklanır, iki log arasında eksik kayıtlar sayılır, log kaybolan segmenti onarır, bozulan bir bayt `Error::Corrupt` verir, dolu disk değişikliği tutup yeniden dener, başarısız fsync `Error::Io` verir ve snapshot yazılmaz.
 
 ## Güvenlik sınırları
 

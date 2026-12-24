@@ -110,7 +110,7 @@ Multipart: `begin_upload` (BeginUpload) -> `put_part` writers (PutPart) -> `comp
 
 ## How it fails and recovers
 
-- Crash or power cut: `Engine::open` reads the snapshot, replays the logs in order and stops at the first torn record (bad length or CRC). A torn tail stays; new records go to a new log.
+- Crash or power cut: `Engine::open` reads the snapshot, replays the logs in order and stops at the first torn record (bad length or CRC). A torn tail stays; new records go to a new log. Records have numbers without a gap from one log to the next, so records that are missing at the end of a log are noticed at the next one (`Engine::count_hole`) and counted in `unread_records`.
 - Inline chunks: replay collects `Repair` items and `OpenTask::repair` writes them back, because the segment may have lost them.
 - Log write failure (for example a full disk): the same record is tried again at the same offset, one second apart (`kLogRetryEvery`). Meanwhile new commits are refused (`stalled_`, `Error::Io`). After `log_tries` (60) tries the caller and everyone behind the record get `Error::NoSpace`. Without room the tries go on, and the store takes changes again once there is some. A failure of another kind sets `broken_` then.
 - Before the disk is full: new objects stop with `Error::NoSpace` while `keep_free` is still left. Records of new things may use half of that, snapshots and compaction three quarters, deletes all of it.
@@ -147,7 +147,7 @@ Tests live in `tests/` and are described in [tests/ARCHITECTURE.md](../tests/ARC
 - `tests/checksum_test.cpp`: `crc32c` and `Sha256` against standard values.
 - `tests/store_test.cpp`: the API (buckets, objects, streaming, ranges, uploads and their limits, listing, restart, changes, corruption, torn log, compaction, dropped writers, many loops, stopping loops, lost segment, segment numbers, failed fsync, stray files and symlinks).
 - `tests/walk_test.cpp`: snapshots and compactions while the store changes between their steps, crash copies from the middle, a store dropped during a snapshot.
-- `tests/record_test.cpp`: logs with records that no store wrote, and records changed at random.
+- `tests/record_test.cpp`: logs with records that no store wrote, records changed at random, records behind a broken one and records missing between two logs.
 - `tests/crash_test.cpp`: `kill -9`, one call at a time and with many calls in the air during snapshots.
 - `tests/disk_full_test.cpp`: a disk that is full for a while and for long, the reserve, compaction with little room, a segment that waits for the log.
 - `tests/power_test.cpp`: power cuts through a FUSE file system, and a failed fsync.
